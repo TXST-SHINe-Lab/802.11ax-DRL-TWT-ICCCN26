@@ -71,7 +71,23 @@ if [ ! -d "$COPY" ]; then
 fi
 grep -q "EE7331-HW-PATCH" "$CTWT/twt-constants.h" && die "the copy still has the bench patch ($CTWT)"
 grep -q "define ACTIVE_NUM_STA 16" "$CTWT/twt-constants.h" || die "the copy is not the 16-STA original"
-log "Copy OK: original 16-STA simulator in $COPY"
+
+# Decision interval. The public twt-constants.h says TWT_UPDATE_INTERVAL_BI 20 (2.05 s per
+# step), but the published runs were made with about 5 BI (0.51 s per step):
+#   * their EDA statistics (stacked_transitions.stats.json) put each STA's cumulative awake +
+#     sleep time at ~20.5 s at the end of a 39-step spawn, i.e. ~0.52 s per step;
+#   * their training episodes carry ~75 MB and ~21,000 mJ, a quarter of what the same 36 steps
+#     carry at 20 BI (~320 MB, ~100,000 mJ), at the same average STA power.
+# So the copy is built with the published value. Override with PUBLISHED_UPDATE_BI.
+UPDATE_BI=${PUBLISHED_UPDATE_BI:-5}
+if ! grep -qE "define TWT_UPDATE_INTERVAL_BI ${UPDATE_BI}( |$)" "$CTWT/twt-constants.h"; then
+    sed -i -E "s/(#define TWT_UPDATE_INTERVAL_BI) [0-9]+/\1 ${UPDATE_BI}/" "$CTWT/twt-constants.h"
+    grep -qE "define TWT_UPDATE_INTERVAL_BI ${UPDATE_BI}( |$)" "$CTWT/twt-constants.h" ||
+        die "could not set TWT_UPDATE_INTERVAL_BI to ${UPDATE_BI} in the copy"
+    rm -f "$COPY/.repro-full-build-done"   # rebuild with the new interval
+    log "Copy: TWT_UPDATE_INTERVAL_BI set to ${UPDATE_BI} (the published runs' value; public code says 20)"
+fi
+log "Copy OK: original 16-STA simulator, ${UPDATE_BI} BI per decision, in $COPY"
 
 # ---- 2. build the copy -------------------------------------------------------------------
 # A FULL build, not just the simulator target: ns3-ai starts every episode with `./ns3 run`,
@@ -176,7 +192,7 @@ EOF
     cp "$run/vecnormalize.pkl" "$dest/vecnormalize.pkl"
     cp "$run/hyperparams.json" "$run/normalization_stats.json" "$dest/" 2>/dev/null || true
     cp "$run"/training_log_*.jsonl "$dest/" 2>/dev/null || true
-    echo "$run" > "$dest/SOURCE"
+    printf '%s\nTWT_UPDATE_INTERVAL_BI=%s\n' "$run" "$UPDATE_BI" > "$dest/SOURCE"
     log "$algo: reproduction vs published run"
     "$PY" "$HERE/compare_repro.py" --published "$pub" --repro "$run" --out "$dest/compare.json"
     log "$algo: model for evaluate.py -> $dest/model_final.zip"

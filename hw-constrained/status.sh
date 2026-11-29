@@ -17,7 +17,8 @@ done
 count() { local n=0; for d in $1; do [ -f "$d/model_final.zip" ] && n=$((n + 1)); done; echo $n; }
 progress() {  # training steps logged so far by a run that has no final model yet
     local d=$1 n
-    n=$(wc -l < "$d/train_episodes.jsonl" 2>/dev/null || echo 0)
+    n=0
+    [ -f "$d/train_episodes.jsonl" ] && n=$(wc -l < "$d/train_episodes.jsonl")
     echo "$(basename "$d"): $n episodes"
 }
 

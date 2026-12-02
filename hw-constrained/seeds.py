@@ -10,6 +10,7 @@ Five disjoint ns-3 seed ranges, so no episode is ever used for two purposes:
                fixed schedule (proposal, Section 3.1); training-distribution traffic, own range
   eval_curve   10 fixed episodes for the learning curves, identical for every run
   test         50 held-out episodes for the final comparison (H1), never seen in training
+  recal        sensible-policy episodes that re-measure the energy constants (recalibrate_energy.py)
 
 FileCommEnv.reset() advances its base seed by one per episode, so a run with base B uses
 B+1, B+2, ... A 15k-step run has 750 episodes, far below SPAN, so ranges never overlap.
@@ -22,6 +23,7 @@ FIXED_SEARCH_BASE = 6_000_000
 OBS_STATS_BASE = 7_000_000
 EVAL_CURVE_BASE = 8_000_000
 TEST_BASE = 9_000_000
+RECAL_BASE = 5_000_000
 
 N_EVAL_CURVE = 10
 N_TEST = 50
@@ -57,3 +59,7 @@ def obs_stats_seeds(n: int):
 
 def fixed_search_seeds(n: int, start: int = 0):
     return [FIXED_SEARCH_BASE + i for i in range(start, start + n)]
+
+
+def recal_seeds(n: int):
+    return [RECAL_BASE + i for i in range(n)]

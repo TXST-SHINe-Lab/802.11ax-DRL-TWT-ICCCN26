@@ -176,8 +176,23 @@ def done_pairs(path: str) -> set:
     return out
 
 
+def _recalibrated_constants() -> bool:
+    sys.path.insert(0, os.path.normpath(os.path.join(_THIS_DIR, "..", "ppo-sb3-scripts")))
+    import run_paths
+
+    try:
+        return "_recalibration" in json.load(open(run_paths.derived_constants_path()))
+    except (OSError, ValueError):
+        return False
+
+
 def evaluate(specs: List[str], seeds: List[int], args) -> List[Dict]:
     """Run every (spec, seed) not yet in args.out; returns the new rows."""
+    if "md1" in specs and _recalibrated_constants():
+        raise SystemExit(
+            "md1 under a recalibrated constants file would not be the M/D/1 baseline of the results:\n"
+            "its decision rule reads NORM.duty_cycle. Evaluate it without TWT_DERIVED_CONSTANTS set."
+        )
     os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
     if args.obs_stats and not os.path.exists(args.obs_stats):
         # Only trained agents need the z-score, and they use the one recorded in their config.

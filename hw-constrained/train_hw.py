@@ -304,6 +304,19 @@ def parse_args(argv=None):
     return args
 
 
+def reward_constants() -> dict:
+    """Which derived_constants.json the reward reads, and whether it is a recalibrated one."""
+    import run_paths
+
+    path = run_paths.derived_constants_path()
+    recal = False
+    try:
+        recal = "_recalibration" in json.load(open(path))
+    except (OSError, ValueError):
+        pass
+    return {"path": os.path.abspath(path), "recalibrated": recal}
+
+
 def main(argv=None):
     args = parse_args(argv)
     # One torch thread per run: runs go in parallel, one per physical core, and each also has an
@@ -312,6 +325,12 @@ def main(argv=None):
 
     run_name = f"{args.algo}_lr{args.learning_rate:g}_seed{args.seed}" + ("_sweep" if args.purpose == "sweep" else "")
     run_dir = os.path.join(args.out_dir, run_name)
+    constants = reward_constants()
+    if constants["recalibrated"] and os.path.abspath(args.out_dir) == os.path.join(_THIS_DIR, "runs"):
+        raise SystemExit(
+            f"TWT_DERIVED_CONSTANTS points at a recalibrated file ({constants['path']}).\n"
+            "Runs trained on it must not mix with the original runs in runs/: pass --out-dir runs_recal."
+        )
     if os.path.exists(os.path.join(run_dir, "model_final.zip")):
         print(f"{run_dir} already has a final model; delete it to rerun.")
         return run_dir
@@ -349,6 +368,7 @@ def main(argv=None):
         "legal_joint_actions": hwc.num_legal_joint_actions(),
         "max_sp_ms": hwc.MAX_SP_DURATION_MS,
         "runner": "mock (TEST ONLY)" if args.mock else "ns-3 via hw_episode_runner.py",
+        "reward_constants": constants,
         "versions": versions(),
     }
     with open(os.path.join(run_dir, "config.json"), "w") as f:

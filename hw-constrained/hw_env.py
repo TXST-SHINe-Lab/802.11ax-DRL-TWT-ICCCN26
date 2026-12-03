@@ -27,6 +27,7 @@ import time
 from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
+from gymnasium import spaces
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _PPO_DIR = os.path.normpath(os.path.join(_THIS_DIR, "..", "ppo-sb3-scripts"))
@@ -95,6 +96,10 @@ class HwConstrainedTWTEnv(FileCommEnv):
         self.builder = APObservationBuilder(
             wake_interval_ms=wake_interval_ms, fallback_epoch_ms=epoch_s * 1000.0, max_sta=MAX_STA
         )
+        # FileCommEnv sizes its space for the published 16 slots; this env's observation has one
+        # slot per STA the ns-3 build allows (ap_observation.MAX_STA), e.g. 20 for a 20-STA bench.
+        self.observation_dim = MAX_STA * PER_STA_FEATURES
+        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(self.observation_dim,), dtype=np.float32)
         self.normalizer = FixedZScore.load(obs_stats_path) if obs_stats_path else FixedZScore.identity()
         self.obs_stats_path = obs_stats_path
 

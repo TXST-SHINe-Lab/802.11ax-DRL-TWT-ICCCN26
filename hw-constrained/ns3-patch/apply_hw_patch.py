@@ -10,13 +10,15 @@ What it changes (every file is backed up to <file>.orig the first time; --revert
 
   twt-constants.h
     ACTIVE_NUM_STA          16 -> --num-sta (5)
+    MAX_NUM_STA             16 -> max(16, --num-sta)   (sizes the shared-memory arrays; rebuild ns-3)
     TWT_UPDATE_INTERVAL_BI  20 -> round(--epoch-s / 102.4 ms)   (25 s -> 244 BI = 24.99 s)
     DURATION_IN_UPDATE      38 -> --num-epochs + --warmup + 2   (spare cycles; the env truncates)
-    + HW_BENCH_MIX, HW_STREAM_RATE_KBPS, HW_RATE_JITTER defines
+    + HW_BENCH_MIX, HW_NUM_STREAMS, HW_STREAM_RATE_KBPS, HW_RATE_JITTER defines
 
   twt-simulation-config.cc  InitializeHeterogeneousNetwork()
-    With HW_BENCH_MIX defined: STAs 0..N-2 are IoT sensors, STA N-1 is one steady CBR stream
-    (the UdpClient "video camera" app, constant packet interval). Rates are re-drawn every
+    With HW_BENCH_MIX defined: the first N - S STAs are IoT sensors and the last S (--streams,
+    default 1; 0 = all sensors) are steady CBR streams (the UdpClient "video camera" app,
+    constant packet interval). Rates are re-drawn every
     episode from the ns-3 RNG, so they change with the episode seed:
       sensor rate  = 256 kbps x U[1 - j, 1 + j]
       stream rate  = HW_STREAM_RATE_KBPS x U[1 - j, 1]   (never above the measured cap)
@@ -62,15 +64,16 @@ CPP_ANCHOR = "    sta_app_configs.clear();\n"
 CPP_BLOCK = """    sta_app_configs.clear();
 
 #ifdef HW_BENCH_MIX
-    // {mark}: HaLow bench mix. STAs 0..N-2 are IoT sensors, STA N-1 is one steady CBR stream.
+    // {mark}: HaLow bench mix. The last HW_NUM_STREAMS STAs are steady CBR streams, the rest IoT sensors.
     // Rates are drawn from the ns-3 RNG, so they change with --randSeed (one per episode).
     {{
         Ptr<UniformRandomVariable> jitter = CreateObject<UniformRandomVariable>();
         uint32_t nSensors = 0;
+        uint32_t nStreams = 0;
         for (uint32_t i = 0; i < nStations; i++)
         {{
             StaApplicationConfig config;
-            if (i + 1 < nStations)
+            if (i + HW_NUM_STREAMS < nStations)
             {{
                 config = IOT_SENSOR_CONFIG;
                 double scale = jitter->GetValue(1.0 - HW_RATE_JITTER, 1.0 + HW_RATE_JITTER);
@@ -84,7 +87,7 @@ CPP_BLOCK = """    sta_app_configs.clear();
                 config.traffic_rate_bps = static_cast<uint32_t>(rate_bps);
                 config.packet_interval =
                     MicroSeconds(static_cast<uint64_t>(config.packet_size_bytes * 8.0 * 1e6 / rate_bps));
-                config.device_name = "Stream-0";
+                config.device_name = "Stream-" + std::to_string(nStreams++);
             }}
             config.sta_id = i;
             sta_app_configs.push_back(config);
@@ -92,7 +95,7 @@ CPP_BLOCK = """    sta_app_configs.clear();
                       << GetDeviceClassName(config.device_class) << ", "
                       << config.traffic_rate_bps / 1000.0 << " kbps)" << std::endl;
         }}
-        std::cout << "HaLow bench mix: " << nSensors << " sensors + 1 stream" << std::endl;
+        std::cout << "HaLow bench mix: " << nSensors << " sensors + " << nStreams << " streams" << std::endl;
         return;
     }}
 #endif
@@ -143,13 +146,16 @@ def set_define(text, name, value, comment):
 def patch_constants(text, a):
     bi = int(round(a.epoch_s * 1000.0 / hwc.BEACON_INTERVAL_MS))
     cycles = a.num_epochs + a.warmup + 2
-    text = set_define(text, "ACTIVE_NUM_STA", a.num_sta, "bench has 5 STAs")
+    max_sta = max(16, a.num_sta)
+    text = set_define(text, "MAX_NUM_STA", max_sta, f"shared-memory arrays sized for {max_sta} STAs")
+    text = set_define(text, "ACTIVE_NUM_STA", a.num_sta, f"bench has {a.num_sta} STAs")
     text = set_define(text, "TWT_UPDATE_INTERVAL_BI", bi, f"{bi} BI = {bi * hwc.BEACON_INTERVAL_MS / 1000:.2f} s epoch")
     text = set_define(text, "DURATION_IN_UPDATE", cycles, f"{a.warmup} warmup + {a.num_epochs} epochs + 2 spare")
     extra = (
         f"\n// {MARK}: HaLow bench traffic mix (hw-constrained/ns3-patch/apply_hw_patch.py)\n"
         f"#define HW_BENCH_MIX 1\n"
-        f"#define HW_STREAM_RATE_KBPS {a.stream_rate_kbps:.1f} // steady stream cap, from iperf on the bench\n"
+        f"#define HW_NUM_STREAMS {a.streams} // the last {a.streams} STAs are steady streams, the rest sensors\n"
+        f"#define HW_STREAM_RATE_KBPS {a.stream_rate_kbps or 0:.1f} // steady stream cap, from iperf on the bench\n"
         f"#define HW_RATE_JITTER {a.rate_jitter} // per-episode rate re-draw, fraction\n"
     )
     if "#define HW_BENCH_MIX" in text:
@@ -162,7 +168,13 @@ def patch_constants(text, a):
 
 def patch_config_cc(text):
     if MARK in text:
-        return text  # Already patched; the block reads its values from the defines
+        if "i + HW_NUM_STREAMS < nStations" in text:
+            return text  # Already patched; the block reads its values from the defines
+        # Patched by an earlier version (exactly one stream): move it to the S-stream block.
+        old_block = text[text.index("#ifdef HW_BENCH_MIX"): text.index("#endif", text.index("#ifdef HW_BENCH_MIX")) + len("#endif\n")]
+        new_block = CPP_BLOCK.format(mark=MARK)
+        new_block = new_block[new_block.index("#ifdef HW_BENCH_MIX"):]
+        return text.replace(old_block, new_block, 1)
     if text.count(CPP_ANCHOR) != 1:
         raise SystemExit("twt-simulation-config.cc: anchor 'sta_app_configs.clear();' not found exactly once")
     return text.replace(CPP_ANCHOR, CPP_BLOCK.format(mark=MARK), 1)
@@ -272,6 +284,8 @@ def main(argv=None):
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--stream-rate-kbps", type=float, default=None,
                    help="Steady-stream cap measured with iperf on the bench (required)")
+    p.add_argument("--streams", type=int, default=1,
+                   help="How many of the STAs are steady streams (the last ones); 0 = all sensors")
     p.add_argument("--rate-jitter", type=float, default=0.5)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--revert", action="store_true", help="Restore every .orig backup")
@@ -294,7 +308,11 @@ def main(argv=None):
                 print(f"  restored {path}")
         return
 
-    if a.stream_rate_kbps is None:
+    if not 1 <= a.num_sta <= 64:
+        p.error("--num-sta must be between 1 and 64")
+    if not 0 <= a.streams <= a.num_sta:
+        p.error("--streams must be between 0 and --num-sta")
+    if a.stream_rate_kbps is None and a.streams > 0:
         p.error("--stream-rate-kbps is required: measure what the bench carries with iperf first "
                 "(proposal, Section 2). Use --dry-run to preview with a placeholder.")
     if not 0 <= a.rate_jitter < 1:
@@ -318,8 +336,13 @@ def main(argv=None):
     if n != 1:
         raise SystemExit("1-collect-data.sh: STEPS_PER_SPAWN default not found")
 
-    print(f"Bench config: {a.num_sta} STAs, epoch {bi} BI ({bi * hwc.BEACON_INTERVAL_MS / 1000:.2f} s), "
+    print(f"Bench config: {a.num_sta} STAs ({a.num_sta - a.streams} sensors + {a.streams} streams, "
+          f"MAX_NUM_STA {max(16, a.num_sta)}), epoch {bi} BI ({bi * hwc.BEACON_INTERVAL_MS / 1000:.2f} s), "
           f"{cycles} update cycles, stream cap {a.stream_rate_kbps} kbps, jitter {a.rate_jitter}")
+    if max(16, a.num_sta) > 16:
+        print("NOTE: MAX_NUM_STA changed, so the ns-3 shared-memory layout and its Python binding change: "
+              "rebuild ns-3 fully (./ns3 build), and retrain every agent (the observation grows to "
+              f"{max(16, a.num_sta)} x 13 = {13 * max(16, a.num_sta)} numbers).")
     backup_and_write(files["const"], const_txt, a.dry_run)
     backup_and_write(files["cc"], cc_txt, a.dry_run)
     backup_and_write(files["trace"], trace_txt, a.dry_run)
@@ -328,7 +351,10 @@ def main(argv=None):
     backup_and_write(files["dial"], dial_txt, a.dry_run)
     backup_and_write(files["collect"], collect_txt, a.dry_run)
     if not a.dry_run:
-        print("\nNext: rebuild ns-3 (./ns3 build twt-main-simulation) before collecting stats or training.")
+        if max(16, a.num_sta) > 16:
+            print("\nNext: rebuild ALL of ns-3 (./ns3 build), not just the example: the Python binding changes too.")
+        else:
+            print("\nNext: rebuild ns-3 (./ns3 build twt-main-simulation) before collecting stats or training.")
 
 
 if __name__ == "__main__":

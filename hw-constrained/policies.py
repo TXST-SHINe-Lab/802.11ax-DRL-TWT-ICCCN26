@@ -208,6 +208,9 @@ class PublishedPolicy:
         from file_comm_env import FileCommEnv, build_ppo_observation
 
         curr = env.prev_env  # HwConstrainedTWTEnv keeps the latest ns-3 dict here
+        n = int(curr.get("num_sta", len(curr.get("sta_observations", []))))
+        if n > FileCommEnv.MAX_STA:
+            raise ValueError(f"The published policy has {FileCommEnv.MAX_STA} STA slots; this network has {n} STAs.")
         obs = build_ppo_observation(self._prev_env, curr, FileCommEnv.MAX_STA)
         self._prev_env = curr
         return obs

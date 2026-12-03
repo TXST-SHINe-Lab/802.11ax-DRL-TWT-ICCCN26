@@ -158,7 +158,12 @@ def cmd_collect(args):
     if args.policy:
         specs = ev.expand_specs(args.policy)
     else:
-        specs = top_fixed_specs(args.top_fixed) + ["md1"] + ev.expand_specs([f"runs:{args.runs_glob}"])
+        specs = top_fixed_specs(args.top_fixed) + ["md1"]
+        try:
+            specs += ev.expand_specs([f"runs:{args.runs_glob}"])
+        except SystemExit:
+            print(f"No finished runs match {args.runs_glob}: using fixed schedules and M/D/1 only "
+                  "(the usual case before the first training, e.g. on a new network).", flush=True)
     seeds = seedplan.recal_seeds(args.episodes)
     finished = ev.done_pairs(args.out)
     if args.obs_stats and not os.path.exists(args.obs_stats):

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -48,7 +49,23 @@ from generate_action_tables import apply_assignment_pattern  # noqa: E402
 import hw_constraints as hwc  # noqa: E402
 
 PER_STA_FEATURES = 13
-MAX_STA = 16
+
+
+def _max_sta_from_build(default: int = 16) -> int:
+    """MAX_NUM_STA from twt-constants.h, the value ns-3 was built with (apply_hw_patch.py sets it).
+
+    The agent's observation has one 13-feature slot per possible STA, so its size must follow
+    the build: 16 slots (208 numbers) for the published layout, 20 (260) for a 20-STA bench.
+    """
+    path = os.path.normpath(os.path.join(_THIS_DIR, "..", "twt-constants.h"))
+    try:
+        m = re.search(r"^#define MAX_NUM_STA\s+(\d+)", open(path).read(), re.M)
+        return int(m.group(1)) if m else default
+    except OSError:
+        return default
+
+
+MAX_STA = _max_sta_from_build()
 
 FEATURE_NAMES = [
     "bsr_queue_ac_be",
@@ -138,7 +155,13 @@ class APObservationBuilder:
     duty: np.ndarray = field(default_factory=lambda: np.zeros(0))
 
     def reset(self, env: Dict, action_in_force: Sequence[int]) -> np.ndarray:
-        self.num_sta = min(int(env.get("num_sta", len(env.get("sta_observations", [])))), self.max_sta)
+        n = int(env.get("num_sta", len(env.get("sta_observations", []))))
+        if n > self.max_sta:
+            raise ValueError(
+                f"The simulation has {n} STAs but the observation has only {self.max_sta} slots: "
+                "re-run apply_hw_patch.py with --num-sta and rebuild ns-3, so MAX_NUM_STA covers them."
+            )
+        self.num_sta = n
         self.cum_awake_ms = np.zeros(self.num_sta)
         self.cum_sleep_ms = np.zeros(self.num_sta)
         d = commanded_durations_ms(action_in_force, self.num_sta)

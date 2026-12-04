@@ -311,3 +311,17 @@ def test_real_bench_capture():
     for s in snap["stations"].values():
         assert s["rx_fragment_count"] > 100 and s["qos_queue_frames"] == 0
         assert s["airtime_used_us"] > 0 and s["ppdus_timed_by_line"] == 0
+
+
+def test_ap_station_dump_cross_check():
+    dump = ("Station 28:d0:43:80:fe:25 (on wlan0)\n\tinactive time:\t40 ms\n\trx bytes:\t9000\n"
+            "\trx packets:\t1500\n\ttx packets:\t30\n"
+            "Station 28:D0:43:80:F6:8C (on wlan0)\n\trx packets:\t7\n")
+    assert live_probe.parse_station_dump(dump) == {S1: 1500, S2: 7}
+    probe = run([rec(qos_data(S1, i), tsft=i + 1) for i in range(9)])
+    snap = probe.snapshot()
+    snap["ap"] = {"host": "mmap", "reachable": True, "rx_packets_since_start": {"sta1": 10, "sta2": None}}
+    text = "\n".join(live_probe.ap_lines(snap))
+    assert "sta1: AP 10, sniffer 9 (90%)" in text and "sta2: not associated at the AP" in text
+    snap["ap"] = {"host": "mmap", "reachable": False}
+    assert "could not read the AP" in live_probe.ap_lines(snap)[0]

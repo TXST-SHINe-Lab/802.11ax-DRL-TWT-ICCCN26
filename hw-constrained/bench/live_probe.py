@@ -17,8 +17,12 @@ From the hardware repo's directory:
 
     python3 ~/probe/live_probe.py --roster config/stations.conf --epochs 1 --save /tmp/probe1.pcap
 
+It also reads the AP's own `rx packets` per station (`iw dev wlan0 station dump`, read-only) at
+the start and at every epoch, and prints them beside the sniffer's MPDU count: the check that
+the sniffer hears what the AP receives. --ap none turns that off.
+
 Options: --epoch seconds per report (25), --epochs N (0 = until Ctrl-C), --airtime-model a,b to
-use a known line instead of fitting one, --sta name=MAC to add or replace stations.
+use a known line for PPDUs without S1G PHY info, --sta name=MAC to add or replace stations.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import frame_probe as fp  # noqa: E402
@@ -73,11 +78,71 @@ def _tail(f, n: int = 8) -> str:
     return "\n".join("    " + x for x in lines[-n:]) or "    (no error text)"
 
 
-def report(probe: fp.FrameProbe, epoch: int, seconds: float, final_notes: bool) -> None:
+def ap_rx_packets(host: str, iface: str = "wlan0") -> Optional[Dict[str, int]]:
+    """MAC -> `rx packets` from the AP's station dump (read-only); None if the AP can't be read."""
+    try:
+        r = subprocess.run(["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
+                            f"iw dev {shlex.quote(iface)} station dump"], capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return None
+    if r.returncode != 0:
+        return None
+    return parse_station_dump(r.stdout.decode(errors="replace"))
+
+
+def parse_station_dump(text: str) -> Dict[str, int]:
+    """MAC -> `rx packets` from `iw dev <if> station dump` output."""
+    out: Dict[str, int] = {}
+    mac = None
+    for line in text.splitlines():
+        t = line.split()
+        if line.startswith("Station") and len(t) >= 2:
+            mac = t[1].lower()
+        elif mac and len(t) >= 3 and t[0] == "rx" and t[1] == "packets:":
+            out[mac] = int(t[2])
+    return out
+
+
+def ap_check(probe: fp.FrameProbe, host: str, base: Optional[Dict[str, int]]) -> Dict:
+    """The AP's rx packets since the start of the capture, per station, beside the sniffer's count."""
+    now = ap_rx_packets(host) if base is not None else None
+    if now is None:
+        return {"host": host, "reachable": False}
+    per = {}
+    for mac, name in probe.stations.items():
+        per[name] = (now[mac] - base[mac]) if (mac in now and mac in base) else None
+    return {"host": host, "reachable": True, "rx_packets_since_start": per}
+
+
+def ap_lines(snap: Dict) -> List[str]:
+    ap = snap.get("ap")
+    if not ap:
+        return []
+    if not ap["reachable"]:
+        return [f"NOTE: could not read the AP's station dump on {ap['host']}: no AP cross-check this epoch."]
+    lines = [f"AP check ({ap['host']} `rx packets` since start, vs the sniffer's RX MPDUs):"]
+    for name in sorted(ap["rx_packets_since_start"]):
+        a = ap["rx_packets_since_start"][name]
+        sn = snap["stations"][name]["rx_fragment_count"]
+        if a is None:
+            lines.append(f"  {name}: not associated at the AP")
+        elif a == 0:
+            lines.append(f"  {name}: AP 0, sniffer {sn}")
+        else:
+            lines.append(f"  {name}: AP {a}, sniffer {sn} ({100 * sn / a:.0f}%)")
+    return lines
+
+
+def report(probe: fp.FrameProbe, epoch: int, seconds: float, final_notes: bool,
+           ap: Optional[Dict] = None) -> None:
     snap = probe.snapshot()
     snap.update(epoch=epoch, seconds=round(seconds, 1), wall_time=round(time.time(), 3))
+    if ap is not None:
+        snap["ap"] = ap
     print(f"\n=== epoch {epoch} ===", file=sys.stderr)
     print(fp.summary(snap, seconds), file=sys.stderr)
+    for line in ap_lines(snap):
+        print(line, file=sys.stderr)
     if final_notes:
         for n in fp.notes(snap):
             print("NOTE: " + n, file=sys.stderr)
@@ -97,6 +162,7 @@ def main(argv=None):
     p.add_argument("--sta", action="append", default=None, help="name=MAC (adds to / overrides the roster)")
     p.add_argument("--airtime-model", type=fp.parse_model_arg, default="auto",
                    help="auto (fit from this capture, default), none, or a,b: PPDU us = a + b * octets")
+    p.add_argument("--ap", default="mmap", help="AP to cross-check rx packets on (ssh name), or none")
     p.add_argument("--snaplen", type=int, default=300)
     p.add_argument("--save", default=None, help="also write the raw pcap here")
     p.add_argument("--capture-cmd", default=None, help=argparse.SUPPRESS)  # tests: replay a file
@@ -125,6 +191,7 @@ def main(argv=None):
     stream = Stream(proc.stdout)
     save = open(a.save, "wb") if a.save else None
     done, t0 = 0, time.time()
+    epoch_ap = lambda: None  # noqa: E731  (replaced once the capture is running)
     try:
         gh = stream.read(24, time.time() + 20)
         if gh is None:
@@ -136,6 +203,12 @@ def main(argv=None):
             raise SystemExit("capture is not radiotap: use the radiotap interface (morse0 on the sniffer)")
         if save:
             save.write(gh)
+        use_ap = bool(a.ap) and a.ap.lower() != "none" and not a.capture_cmd
+        ap_base = ap_rx_packets(a.ap) if use_ap else None
+        if use_ap and ap_base is None:
+            print(f"WARNING: could not read the station dump on {a.ap}; continuing without the AP check",
+                  file=sys.stderr)
+        epoch_ap = (lambda: ap_check(probe, a.ap, ap_base)) if use_ap else (lambda: None)
         print(f"capturing on {where}, {a.epoch:.0f} s per epoch ...", file=sys.stderr)
         t0 = time.time()
         t_end = t0 + a.epoch
@@ -156,14 +229,14 @@ def main(argv=None):
                 break
             if time.time() >= t_end:
                 done += 1
-                report(probe, done, time.time() - t0, final_notes=(done == a.epochs))
+                report(probe, done, time.time() - t0, final_notes=(done == a.epochs), ap=epoch_ap())
                 t_end += a.epoch
         if ended:
             print(f"\nthe capture stream from {where} ended after {time.time() - t0:.1f} s, "
                   f"before epoch {done + 1} finished. Its error output:\n{_tail(err)}", file=sys.stderr)
-            report(probe, done + 1, time.time() - t0, final_notes=True)
+            report(probe, done + 1, time.time() - t0, final_notes=True, ap=epoch_ap())
     except KeyboardInterrupt:
-        report(probe, done + 1, time.time() - t0, final_notes=True)
+        report(probe, done + 1, time.time() - t0, final_notes=True, ap=epoch_ap())
     finally:
         proc.terminate()
         try:

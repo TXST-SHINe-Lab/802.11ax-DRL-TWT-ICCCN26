@@ -130,16 +130,17 @@ def parse_station_dump(text: str) -> Dict[str, int]:
     return out
 
 
-def ap_verdict(ap: int, sniffer: int, retries: int, per_burst: Optional[float]) -> str:
+def ap_verdict(ap: int, sniffer: int, per_burst: Optional[float]) -> str:
+    """Both sides count distinct frames: the AP's counter drops duplicate copies, and the
+    sniffer side counts distinct sequence numbers."""
     diff = sniffer - ap
     if abs(diff) <= max(3, round(0.02 * ap)):
         return "match"
     if per_burst and abs(diff) <= 1.5 * per_burst:
-        return (f"off by about one TWT burst (~{per_burst:.0f} frames): a burst that fell inside an "
+        return (f"off by about one burst (~{per_burst:.0f} frames): a burst that fell inside an "
                 f"AP read, not a coverage gap")
     if diff > 0:
-        return (f"sniffer saw {diff} more: it counts every retransmitted copy, the AP's counter drops "
-                f"duplicates (retries seen: {retries})")
+        return f"sniffer heard {diff} frames the AP never received, even after retries"
     return f"sniffer missed {-diff} frames the AP received (placement, or frames it heard corrupted)"
 
 
@@ -149,7 +150,8 @@ def ap_lines(snap: Dict) -> List[str]:
         return []
     if not ap["reachable"]:
         return [f"NOTE: could not read the AP's station dump on {ap['host']}: no AP cross-check this epoch."]
-    lines = [f"AP check: {ap['host']} `rx packets` vs the sniffer's RX MPDUs, same {ap['window_s']} s window:"]
+    lines = [f"AP check: {ap['host']} `rx packets` (distinct frames) vs the distinct frames the sniffer heard, "
+             f"same {ap['window_s']} s window:"]
     for name in sorted(ap["stations"]):
         v, s = ap["stations"][name], snap["stations"][name]
         if v["ap"] is None:
@@ -158,7 +160,7 @@ def ap_lines(snap: Dict) -> List[str]:
             lines.append(f"  {name}: AP 0, sniffer {v['sniffer']}")
         else:
             lines.append(f"  {name}: AP {v['ap']}, sniffer {v['sniffer']} ({100 * v['sniffer'] / v['ap']:.0f}%) - "
-                         + ap_verdict(v["ap"], v["sniffer"], s["retries"], s["frames_per_burst"]))
+                         + ap_verdict(v["ap"], v["sniffer"], s["frames_per_burst"]))
     return lines
 
 
@@ -241,7 +243,7 @@ def main(argv=None):
             probe.feed(d, orig)
 
     def counts() -> Dict[str, int]:
-        return {n: probe.sta[m].rx_fragment_count for m, n in probe.stations.items()}
+        return {n: probe.sta[m].unique_msdus() for m, n in probe.stations.items()}
 
     base: Dict = {}
 

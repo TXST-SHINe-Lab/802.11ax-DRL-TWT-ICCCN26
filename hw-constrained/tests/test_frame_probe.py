@@ -318,10 +318,10 @@ def test_ap_station_dump_and_verdicts():
             "\trx packets:\t1500\n\ttx packets:\t30\n"
             "Station 28:D0:43:80:F6:8C (on wlan0)\n\trx packets:\t7\n")
     assert live_probe.parse_station_dump(dump) == {S1: 1500, S2: 7}
-    assert live_probe.ap_verdict(1000, 1010, 0, 50.0) == "match"
-    assert "one TWT burst" in live_probe.ap_verdict(1094, 1037, 0, 41.5)
-    assert "retransmitted" in live_probe.ap_verdict(1000, 1300, 290, 40.0)
-    assert "missed 300" in live_probe.ap_verdict(1300, 1000, 0, 40.0)
+    assert live_probe.ap_verdict(1000, 1010, 50.0) == "match"
+    assert "one burst" in live_probe.ap_verdict(1094, 1037, 41.5)
+    assert "never received" in live_probe.ap_verdict(1000, 1300, 40.0)
+    assert "missed 300" in live_probe.ap_verdict(1300, 1000, 40.0)
     snap = run([rec(qos_data(S1, i), tsft=i + 1) for i in range(9)]).snapshot()
     snap["ap"] = {"host": "mmap", "reachable": True, "window_s": 25.0,
                   "stations": {"sta1": {"ap": 9, "sniffer": 9}, "sta2": {"ap": None, "sniffer": 0}}}
@@ -331,39 +331,63 @@ def test_ap_station_dump_and_verdicts():
     assert "could not read the AP" in live_probe.ap_lines(snap)[0]
 
 
-# --- the 2.8.5 sniffer: an A-MPDU status field whose reference never changes ----------------
+# --- the 2.8.5 sniffer: an A-MPDU status field that never changes --------------------------
+# Seen on the bench (probe1.pcap --dump): reference 1 and flags 0x004c ("last subframe known",
+# "is last", EOF) on every subframe, while subframes of one PPDU share a TSFT.
+CONST_FLAGS = fp.AMPDU_LAST_KNOWN | fp.AMPDU_IS_LAST | 0x40
 
-def _bench_285(n_bursts=3, ampdus_per_burst=4, per_ampdu=5, ref=0):
-    """TWT bursts 1 s apart; in each, A-MPDUs of per_ampdu subframes sharing one TSFT."""
+
+def _bench_285(n_bursts=3, ampdus_per_burst=4, per_ampdu=5, ref=1, flags=CONST_FLAGS, skip=0):
+    """Bursts 1 s apart; in each, A-MPDUs of per_ampdu subframes sharing one TSFT. skip: sequence
+    numbers the station uses between bursts without sending (dropped before the air)."""
     recs, seq = [], 0
     for b in range(n_bursts):
         t = 1_000_000 * (b + 1)
         for _ in range(ampdus_per_burst):
             for _ in range(per_ampdu):
                 recs.append(rec(qos_data(S1, seq % 4096, body=b"x" * 1500), tsft=t, ampdu_ref=ref,
-                                s1g=SHORT_8M_MCS7_SGI))
+                                ampdu_flags=flags, s1g=SHORT_8M_MCS7_SGI))
                 seq += 1
             t += 2500
+        seq += skip
     return recs
 
 
-def test_constant_ampdu_reference_still_splits_ppdus_by_tsft():
+def test_constant_ampdu_field_still_splits_ppdus_by_tsft():
     snap = run(_bench_285()).snapshot()
     s = snap["stations"]["sta1"]
     assert s["ppdus"] == 12 and s["mpdus_per_ppdu"] == 5.0          # 3 bursts x 4 A-MPDUs of 5
-    assert s["bursts"] == 3 and s["frames_per_burst"] == 20.0
+    assert s["bursts"] == 3 and s["frames_per_burst"] == 20.0 and s["burst_period_ms"] == 1000.0
     one = fp.s1g_txtime_us(fp.psdu_octets([HDR + 1500] * 5), SHORT_8M_MCS7_SGI)
-    assert s["airtime_used_us"] == 12 * one                          # not one giant PPDU
-    assert snap["capture"]["ampdu_refs_distinct"] == 1
-    assert any("reference never changes" in n for n in fp.notes(snap))
+    assert s["airtime_used_us"] == 12 * one                          # neither one giant PPDU nor 60
+    cap = snap["capture"]
+    assert cap["ampdu_refs_distinct"] == 1 and cap["ampdu_flag_values"] == ["0x004c"]
+    assert any("A-MPDU field is constant" in n for n in fp.notes(snap))
 
 
-def test_ampdu_last_flag_closes_the_ppdu():
+def test_ampdu_last_flag_is_used_only_without_a_timestamp():
     last = fp.AMPDU_LAST_KNOWN | fp.AMPDU_IS_LAST
-    recs = [rec(qos_data(S1, 1), tsft=7, ampdu_ref=3, ampdu_flags=fp.AMPDU_LAST_KNOWN),
-            rec(qos_data(S1, 2), tsft=7, ampdu_ref=3, ampdu_flags=last),
-            rec(qos_data(S1, 3), tsft=7, ampdu_ref=3, ampdu_flags=last)]  # same stamps, new PPDU
-    assert run(recs).snapshot()["stations"]["sta1"]["ppdus"] == 2
+    no_ts = [rec(qos_data(S1, 1), ampdu_ref=3, ampdu_flags=fp.AMPDU_LAST_KNOWN),
+             rec(qos_data(S1, 2), ampdu_ref=3, ampdu_flags=last),
+             rec(qos_data(S1, 3), ampdu_ref=3, ampdu_flags=last)]
+    assert run(no_ts).snapshot()["stations"]["sta1"]["ppdus"] == 2
+    with_ts = [rec(qos_data(S1, i), tsft=7, ampdu_ref=1, ampdu_flags=last) for i in range(3)]
+    assert run(with_ts).snapshot()["stations"]["sta1"]["ppdus"] == 1   # every frame says "last"
+
+
+def test_sequence_numbers_unique_and_never_heard():
+    t = fp.SeqTrack()
+    for q in (10, 11, 11, 15, 13, 16):          # copy of 11; 12-14 skipped, then 13 arrives late
+        t.add(q)
+    assert (t.unique, t.gaps) == (5, 2)          # 10 11 15 13 16 heard; 12 and 14 never
+    w = fp.SeqTrack()
+    for q in (4094, 4095, 1):                    # wraps at 4096: 0 skipped
+        w.add(q)
+    assert (w.unique, w.gaps) == (3, 1)
+    snap = run(_bench_285(skip=40)).snapshot()   # 20 sent per burst, 40 more numbers used between
+    s = snap["stations"]["sta1"]
+    assert (s["unique_msdus"], s["seq_never_heard"]) == (60, 80)
+    assert any("never appeared on the air" in n for n in fp.notes(snap))
 
 
 def test_dump_shows_tsft_reference_and_sequence(tmp_path, capsys):
@@ -375,7 +399,7 @@ def test_dump_shows_tsft_reference_and_sequence(tmp_path, capsys):
     assert len(rows) == 3
     assert rows[0].split()[:3] == ["1000000", "sta1", "QoS"]
     assert rows[1].split()[1] == "+0" and rows[2].split()[1] == "+2500"   # shared TSFT, then next PPDU
-    assert "0/0x0000" in rows[0] and "8M MCS7s" in rows[0]
+    assert "1/0x004c" in rows[0] and "8M MCS7s" in rows[0]
 
 
 def test_live_probe_over_stand_in_ssh(tmp_path, monkeypatch, capsys):
@@ -407,9 +431,22 @@ esac
     # both sides are deltas over the same window: the AP's counter moved 60 between its two reads,
     # and the sniffer's window count is whatever of the replayed 60 frames arrived after the baseline
     v = snap["ap"]["stations"]["sta1"]
-    assert v["ap"] == 60 and 0 <= v["sniffer"] <= snap["stations"]["sta1"]["rx_fragment_count"] == 60
+    assert v["ap"] == 60 and 0 <= v["sniffer"] <= snap["stations"]["sta1"]["unique_msdus"] == 60
     calls = log.read_text().splitlines()
     assert any("-M" in c and "ControlPersist=120" in c for c in calls)          # master opened
     assert sum("station dump" in c and "ControlMaster=no" in c for c in calls) == 2
     assert any("-O exit" in c for c in calls)                                  # and closed
     assert "AP check: mmap" in err
+
+
+def test_burst_period_counts_one_service_period_once():
+    # 2.4.4-era pattern: a QoS Null at the start and one 63.5 ms later, at the end of each 65 ms
+    # service period, once a second: one burst per second, not two.
+    null = fp.build_mac(2, 12, AP, S1, AP, to_ds=True, qos=fp.qos_control(0))
+    recs = []
+    for k in range(6):
+        recs += [rec(null, tsft=1_000_000 * k + 37), rec(null, tsft=1_000_000 * k + 63_537)]
+    s = run(recs).snapshot()["stations"]["sta1"]
+    assert s["bursts"] == 6 and s["burst_period_ms"] == 1000.0
+    fast = [rec(qos_data(S1, i), tsft=102_400 * i) for i in range(8)]   # one frame per 102.4 ms
+    assert run(fast).snapshot()["stations"]["sta1"]["burst_period_ms"] == 102.4

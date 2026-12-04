@@ -450,3 +450,17 @@ def test_burst_period_counts_one_service_period_once():
     assert s["bursts"] == 6 and s["burst_period_ms"] == 1000.0
     fast = [rec(qos_data(S1, i), tsft=102_400 * i) for i in range(8)]   # one frame per 102.4 ms
     assert run(fast).snapshot()["stations"]["sta1"]["burst_period_ms"] == 102.4
+
+
+def test_sequence_tracking_survives_wraparound_when_most_numbers_are_never_heard():
+    # What the bench showed: a station uses ~6,400 numbers in 25 s (they wrap at 4096) and only
+    # about 1 in 5 reaches the air. Reused numbers after a wrap are new frames, not copies.
+    t = fp.SeqTrack()
+    heard = list(range(0, 3 * 4096, 8))                 # every 8th number, three wraps' worth
+    for i, s in enumerate(heard):
+        t.add(s % 4096)
+        if i % 10 == 0:
+            t.add(s % 4096)                              # a retransmitted copy: not new
+    span = heard[-1] - heard[0] + 1
+    assert t.unique == len(heard) == 1536
+    assert t.gaps == span - len(heard)

@@ -563,37 +563,50 @@ def stations_from_args(roster: Optional[str], sta: Optional[List[str]]) -> Dict[
 SEQ_MOD = 4096
 
 
+SEQ_COPY_WINDOW = 512  # how far behind the newest number a frame can still be a copy or late retry
+
+
 @dataclass
 class SeqTrack:
     """Sequence numbers of one station's data on one TID: distinct MSDUs heard, numbers skipped.
 
     A retransmission keeps its sequence number, so a number heard again is a copy, not a new
     MSDU. A number that jumps ahead by k leaves k - 1 numbers that never appeared on the air,
-    unless one turns up later (a late retry), which then stops counting as skipped.
+    unless one turns up later (a late retry), which then stops counting as skipped. "Heard
+    before" is judged within SEQ_COPY_WINDOW numbers of the newest one, never by how many
+    frames were heard: a station whose frames mostly never reach the air reuses its numbers
+    (they wrap at 4096) before a fixed-size list of heard numbers would forget them.
     """
     last: Optional[int] = None
     unique: int = 0
     gaps: int = 0
-    window: Deque[int] = field(default_factory=lambda: deque(maxlen=1024))
+    order: Deque[int] = field(default_factory=deque)
     seen: Set[int] = field(default_factory=set)
 
+    def _behind(self, seq: int) -> int:
+        return (self.last - seq) % SEQ_MOD
+
     def add(self, seq: int) -> None:
-        if seq in self.seen:
-            return
-        self.unique += 1
         if self.last is None:
-            self.last = seq
+            self.last, self.unique = seq, 1
         else:
             adv = (seq - self.last) % SEQ_MOD
-            if adv < SEQ_MOD // 2:
+            if adv == 0:
+                return                        # a copy of the newest
+            if adv < SEQ_MOD // 2:            # ahead: a new MSDU
+                self.unique += 1
                 self.gaps += adv - 1
                 self.last = seq
-            elif self.gaps:
-                self.gaps -= 1
-        if len(self.window) == self.window.maxlen:
-            self.seen.discard(self.window[0])
-        self.window.append(seq)
+            elif adv > SEQ_MOD - SEQ_COPY_WINDOW and seq not in self.seen:
+                self.unique += 1              # late, never heard: no longer a gap
+                if self.gaps:
+                    self.gaps -= 1
+            else:
+                return                        # a copy, or too old to be anything but one
+        self.order.append(seq)
         self.seen.add(seq)
+        while self.order and self._behind(self.order[0]) >= SEQ_COPY_WINDOW:
+            self.seen.discard(self.order.popleft())
 
 
 @dataclass

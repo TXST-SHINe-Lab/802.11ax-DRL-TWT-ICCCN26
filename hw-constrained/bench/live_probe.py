@@ -99,15 +99,20 @@ class ApReader:
         except subprocess.TimeoutExpired:
             pass  # reads still work, each over its own connection
 
-    def read(self) -> Optional[Dict[str, int]]:
+    def run(self, cmd: str) -> Optional[str]:
+        """Output of one command on the AP, or None if it failed or the AP can't be reached."""
         try:
-            r = subprocess.run(["ssh", "-n", *self.base, "-o", "ControlMaster=no", self.host,
-                                f"iw dev {shlex.quote(self.iface)} station dump"], capture_output=True, timeout=30)
+            r = subprocess.run(["ssh", "-n", *self.base, "-o", "ControlMaster=no", self.host, cmd],
+                               capture_output=True, timeout=30)
         except subprocess.TimeoutExpired:
             return None
         if r.returncode != 0:
             return None
-        return parse_station_dump(r.stdout.decode(errors="replace"))
+        return r.stdout.decode(errors="replace")
+
+    def read(self) -> Optional[Dict[str, int]]:
+        out = self.run(f"iw dev {shlex.quote(self.iface)} station dump")
+        return None if out is None else parse_station_dump(out)
 
     def close(self) -> None:
         try:

@@ -107,6 +107,8 @@ RT_FIELD_NAMES = {
     26: "0-length PSDU", 27: "L-SIG", 28: "TLV",
 }
 RT_FLAG_FCS_AT_END = 0x10
+AMPDU_LAST_KNOWN = 0x0004
+AMPDU_IS_LAST = 0x0008
 RT_FLAG_BAD_FCS = 0x40
 
 QUEUE_UNIT_OCTETS = 256
@@ -123,6 +125,7 @@ class Radiotap:
     tsft: Optional[int] = None
     flags: int = 0
     ampdu_ref: Optional[int] = None
+    ampdu_flags: Optional[int] = None   # 0x0004 last subframe known, 0x0008 this is the last
     present: Tuple[int, ...] = ()     # every present-bitmap word, for diagnostics
     tlv_types: Tuple[int, ...] = ()   # radiotap TLV types (bit 28); 32 is S1G
     zero_length_psdu: Optional[int] = None  # field 26: 2 = S1G NDP (no MAC frame follows)
@@ -203,7 +206,7 @@ def parse_radiotap(d: bytes) -> Radiotap:
         elif bit == 1:
             rt.flags = d[off]
         elif bit == 20:
-            (rt.ampdu_ref,) = struct.unpack_from("<I", d, off)
+            rt.ampdu_ref, rt.ampdu_flags = struct.unpack_from("<IH", d, off)
         elif bit == 26:
             rt.zero_length_psdu = d[off]
         off += size
@@ -231,6 +234,7 @@ class Mac:
     frag: int = 0
     qos: Optional[int] = None  # QoS Control, little-endian 16 bits
     protected: bool = False    # Protected Frame bit: the body is encrypted
+    seq: Optional[int] = None  # sequence number (data and management frames)
 
 
 def _mac_str(b: bytes) -> str:
@@ -249,9 +253,10 @@ def parse_mac(m: bytes) -> Optional[Mac]:
     to_ds, from_ds, retry = flags & 0x1, flags & 0x2, bool(flags & 0x08)
     addr2 = _mac_str(m[10:16]) if len(m) >= 16 else None
     mac = Mac(pv=0, ftype=ftype, subtype=sub, retry=retry, addr2=addr2, protected=bool(flags & 0x40))
-    if ftype == 2 and len(m) >= 24:  # data
+    if ftype in (0, 2) and len(m) >= 24:
         (seq,) = struct.unpack_from("<H", m, 22)
-        mac.frag = seq & 0xF
+        mac.frag, mac.seq = seq & 0xF, seq >> 4
+    if ftype == 2 and len(m) >= 24:  # data
         off = 24 + (6 if (to_ds and from_ds) else 0)
         if sub & 0x8 and len(m) >= off + 2:  # QoS subtypes carry QoS Control
             (mac.qos,) = struct.unpack_from("<H", m, off)
@@ -356,7 +361,8 @@ def _mac_bytes(s: str) -> bytes:
 
 
 def build_radiotap(tsft: Optional[int] = None, flags: int = 0, ampdu_ref: Optional[int] = None,
-                   s1g: Optional[S1GPhy] = None, zero_length_psdu: Optional[int] = None) -> bytes:
+                   s1g: Optional[S1GPhy] = None, zero_length_psdu: Optional[int] = None,
+                   ampdu_flags: int = 0) -> bytes:
     present, fields = 0, b""
     off = 8
     if tsft is not None:
@@ -367,7 +373,7 @@ def build_radiotap(tsft: Optional[int] = None, flags: int = 0, ampdu_ref: Option
     if ampdu_ref is not None:
         present |= 1 << 20
         pad = (-off) % 4
-        fields += b"\0" * pad + struct.pack("<IHBB", ampdu_ref, 0, 0, 0); off += pad + 8
+        fields += b"\0" * pad + struct.pack("<IHBB", ampdu_ref, ampdu_flags, 0, 0); off += pad + 8
     if zero_length_psdu is not None:
         present |= 1 << 26
         fields += bytes([zero_length_psdu]); off += 1
@@ -424,6 +430,7 @@ FIT_CLASS_OCTETS = 2000   # PPDU-size class width
 FIT_MAX_GAP_US = 50_000   # longer gaps are not back-to-back transmissions
 FIT_MIN_SAMPLES = 5       # gaps a size class needs before its minimum is trusted
 FIT_MIN_CLASSES = 3       # size classes needed for a line
+BURST_GAP_US = 50_000     # a silence this long ends a station's burst (TWT service period)
 
 Model = Tuple[float, float]
 
@@ -569,6 +576,9 @@ class StaCounters:
     retries: int = 0
     fragments_nonzero: int = 0     # MPDUs with fragment number > 0
     phy: Counter = field(default_factory=Counter)  # PPDUs per "8M MCS7s"-style label
+    mpdus: int = 0                 # every MPDU from the station, good or bad FCS
+    bursts: int = 0                # runs of frames separated by >= BURST_GAP_US of silence
+    last_tsft: Optional[int] = None
 
 
 @dataclass
@@ -612,6 +622,9 @@ class FrameProbe:
     tsft_last_us: Optional[int] = None
     rt_fields: set = field(default_factory=set)
     rt_tlv_types: set = field(default_factory=set)
+    ampdu_frames: int = 0          # station frames carrying the A-MPDU status field
+    ampdu_last_known: int = 0      # ... with "last subframe known" set
+    ampdu_refs: set = field(default_factory=set)  # distinct reference numbers (capped)
     _open: Dict[str, _Ppdu] = field(default_factory=dict)
     _last_bulk: Dict[str, Tuple[int, int]] = field(default_factory=dict)  # MAC -> (start, octets)
     _gaps: Dict[int, Tuple[int, int]] = field(default_factory=dict)       # class -> (n, min gap)
@@ -685,6 +698,11 @@ class FrameProbe:
             else:
                 self.other_frames += 1
             return
+        c.mpdus += 1
+        if rt.tsft is not None:
+            if c.last_tsft is None or rt.tsft - c.last_tsft >= BURST_GAP_US:
+                c.bursts += 1
+            c.last_tsft = rt.tsft
         # The station transmitted this frame whether or not it arrived intact: its air time counts.
         self._add_to_ppdu(m, rt, mac, max(0, orig_len - rt.length))
         if bad:
@@ -714,12 +732,17 @@ class FrameProbe:
             c.last_rx_timestamp_us = max(c.last_rx_timestamp_us, rt.tsft)
 
     def _add_to_ppdu(self, m: str, rt: Radiotap, mac: Mac, octets: int) -> None:
+        # One PPDU = consecutive frames of one station sharing the A-MPDU reference AND the TSFT.
+        # The reference alone is not enough: mac80211 requires a distinct number per A-MPDU, but
+        # the 2.8.5 sniffer reports one constant reference, and the sniffer stamps one TSFT per
+        # PPDU. Requiring both splits correctly whichever of the two a driver gets right.
         if rt.ampdu_ref is not None:
-            key = ("ref", rt.ampdu_ref)
-        elif rt.tsft is not None:
-            key = ("tsft", rt.tsft)
-        else:
-            key = None  # nothing to group on: the frame is its own PPDU
+            self.ampdu_frames += 1
+            if len(self.ampdu_refs) < 10_000:
+                self.ampdu_refs.add(rt.ampdu_ref)
+            if rt.ampdu_flags and rt.ampdu_flags & AMPDU_LAST_KNOWN:
+                self.ampdu_last_known += 1
+        key = (rt.ampdu_ref, rt.tsft) if (rt.ampdu_ref is not None or rt.tsft is not None) else None
         p = self._open.get(m)
         if p is not None and (key is None or p.key != key):
             self._close(m)
@@ -730,7 +753,9 @@ class FrameProbe:
         p.lengths.append(octets)
         if is_bulk(mac.ftype, mac.subtype):
             p.bulk_octets += octets
-        if key is None:
+        last = (rt.ampdu_flags is not None and rt.ampdu_flags & AMPDU_LAST_KNOWN
+                and rt.ampdu_flags & AMPDU_IS_LAST)
+        if key is None or last:
             self._close(m)
 
     def _close(self, m: str) -> None:
@@ -822,6 +847,9 @@ class FrameProbe:
                 "mgmt_frames": c.mgmt_frames, "ctrl_frames": c.ctrl_frames,
                 "qos_queue_frames": c.qos_queue_frames, "retries": c.retries,
                 "fragments_nonzero": c.fragments_nonzero,
+                "mpdus_per_ppdu": round(c.mpdus / v["ppdus"], 2) if v["ppdus"] else None,
+                "bursts": c.bursts,
+                "frames_per_burst": round(c.mpdus / c.bursts, 1) if c.bursts else None,
             }
         if n_untimed == 0 and n_exact:
             method = "exact: each PPDU's S1G TXVECTOR from the radiotap S1G TLV"
@@ -848,6 +876,9 @@ class FrameProbe:
                 "tsft_first_us": self.tsft_first_us, "tsft_last_us": self.tsft_last_us,
                 "radiotap_fields": [RT_FIELD_NAMES.get(b, f"bit {b}") for b in sorted(self.rt_fields)],
                 "radiotap_tlv_types": sorted(self.rt_tlv_types),
+                "ampdu_frames": self.ampdu_frames,
+                "ampdu_refs_distinct": len(self.ampdu_refs),
+                "ampdu_last_known": self.ampdu_last_known,
             },
         }
 
@@ -868,10 +899,10 @@ def summary(snap: Dict, seconds: Optional[float] = None) -> str:
         f"air time: {snap['airtime_method']}",
     ]
     now = cap["tsft_last_us"]
-    hdr = (f"{'station':<8}{'data':>7}{'null':>6}{'mgmt':>5}{'PPDUs':>7}{'q-size':>7}{'BSR_BE':>8}"
-           f"{'airtime':>9}{'FCS':>5}{'RX':>7}{'last RX':>8}  main PHY")
-    sub = (f"{'':<8}{'':>7}{'':>6}{'':>5}{'':>7}{'frames':>7}{'bytes':>8}"
-           f"{'ms':>9}{'err':>5}{'MPDUs':>7}{'s ago':>8}")
+    hdr = (f"{'station':<8}{'data':>7}{'null':>5}{'mgmt':>5}{'PPDUs':>7}{'MPDU/':>6}{'retry':>6}{'qsize':>6}"
+           f"{'BSR':>8}{'airtime':>9}{'FCS':>5}{'RX':>7}{'last RX':>8}  main PHY")
+    sub = (f"{'':<8}{'':>7}{'':>5}{'':>5}{'':>7}{'PPDU':>6}{'':>6}{'frames':>6}"
+           f"{'bytes':>8}{'ms':>9}{'err':>5}{'MPDUs':>7}{'s ago':>8}")
     lines += ["", hdr, sub, "-" * len(hdr)]
     for name in sorted(snap["stations"]):
         s = snap["stations"][name]
@@ -881,8 +912,9 @@ def summary(snap: Dict, seconds: Optional[float] = None) -> str:
                if now and s["last_rx_timestamp_us"] else "never")
         tot = sum(s["phy"].values())
         main = ", ".join(f"{k} {100 * v // tot}%" for k, v in list(s["phy"].items())[:2]) if tot else "-"
-        lines.append(f"{name:<8}{s['data_frames']:>7}{s['null_frames']:>6}{s['mgmt_frames']:>5}{s['ppdus']:>7}"
-                     f"{s['qos_queue_frames']:>7}{bsr:>8}{air:>9}{s['fcs_error_count']:>5}"
+        per = "-" if s["mpdus_per_ppdu"] is None else f"{s['mpdus_per_ppdu']:.1f}"
+        lines.append(f"{name:<8}{s['data_frames']:>7}{s['null_frames']:>5}{s['mgmt_frames']:>5}{s['ppdus']:>7}"
+                     f"{per:>6}{s['retries']:>6}{s['qos_queue_frames']:>6}{bsr:>8}{air:>9}{s['fcs_error_count']:>5}"
                      f"{s['rx_fragment_count']:>7}{ago:>8}  {main}")
     for name, t in sorted(snap["twt_setup"].items()):
         lines.append(f"TWT Setup {t['direction']} {name}: {t['setup_command']}, interval {t['wake_interval_us']} us, "
@@ -920,6 +952,9 @@ def notes(snap: Dict) -> List[str]:
                    "(monitor flag fcsfail), so fcs_error_count = 0 is not yet proof of a clean channel.")
     if any(s["airtime_used_us"] is None for n, s in stas.items() if n in heard):
         out.append(f"Air time unknown for some stations: {snap['airtime_method']}.")
+    if cap["ampdu_frames"] and cap["ampdu_refs_distinct"] == 1:
+        out.append("The sniffer's A-MPDU reference never changes, so PPDUs are told apart by timestamp "
+                   "(one TSFT per PPDU on this sniffer). Check with --dump that subframes share a TSFT.")
     if cap["ndp_frames"]:
         out.append(f"{cap['ndp_frames']} S1G NDP frames (NDP ACK / Block Ack / PS-Poll) carry no address, so "
                    "they are not in any station's air time or MPDU count.")
@@ -934,19 +969,68 @@ def notes(snap: Dict) -> List[str]:
     return out
 
 
+FRAME_NAMES = {(2, 8): "QoS Data", (2, 12): "QoS Null", (2, 0): "Data", (2, 4): "Null",
+               (0, 13): "Action", (0, 14): "ActionNoAck", (3, 1): "S1G Beacon", (0, 8): "Beacon"}
+
+
+def dump_line(d: bytes, orig: int, stations: Dict[str, str], want: str, prev_tsft: Optional[int]):
+    """One readable line per record for --dump, or None if the record is not the one wanted."""
+    try:
+        rt = parse_radiotap(d)
+    except ValueError:
+        return None
+    if rt.zero_length_psdu is not None:
+        who, what, mac = "-", "S1G NDP", None
+    else:
+        mac = parse_mac(d[rt.length:])
+        if mac is None:
+            return None
+        who = stations.get(mac.addr2 or "", mac.addr2 or "-")
+        what = FRAME_NAMES.get((mac.ftype, mac.subtype), f"type {mac.ftype}/{mac.subtype}")
+        if mac.pv:
+            what = "PV1"
+    if want != "any" and who != want:
+        return None
+    dt = "" if prev_tsft is None or rt.tsft is None else f"{rt.tsft - prev_tsft:+d}"
+    amp = "-" if rt.ampdu_ref is None else f"{rt.ampdu_ref}/0x{rt.ampdu_flags or 0:04x}"
+    seq = "-" if mac is None or mac.seq is None else str(mac.seq)
+    retry = "R" if mac is not None and mac.retry else ""
+    bad = "BADFCS" if rt.flags & RT_FLAG_BAD_FCS else ""
+    phy = rt.s1g.label() if rt.s1g else "-"
+    line = (f"{'-' if rt.tsft is None else rt.tsft:>14} {dt:>9} {who:<8} {what:<11} {orig - rt.length:>5} "
+            f"{seq:>5}{retry:<2} {amp:>13} {phy:<11} {bad}")
+    return line, rt.tsft
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("pcap")
     p.add_argument("--roster", default=None, help="config/stations.conf of the hardware repo")
     p.add_argument("--sta", action="append", default=None, help="name=MAC, one per station")
     p.add_argument("--airtime-model", type=parse_model_arg, default="auto",
-                   help="auto (fit from the capture, default), none, or a,b: PPDU us = a + b * octets")
+                   help="auto (fit from the capture, default), none, or a,b: PPDU us = a + b * octets "
+                        "(only for PPDUs without S1G PHY information)")
+    p.add_argument("--dump", default=None, metavar="STATION:N",
+                   help="also print the first N records from STATION (a roster name, or 'any')")
     p.add_argument("--json", default=None)
     a = p.parse_args(argv)
-    probe = FrameProbe(stations=stations_from_args(a.roster, a.sta), airtime_model=a.airtime_model)
+    stations = stations_from_args(a.roster, a.sta)
+    want, left = None, 0
+    if a.dump:
+        want, _, n = a.dump.partition(":")
+        left = int(n) if n.isdigit() else 40
+    probe = FrameProbe(stations=stations, airtime_model=a.airtime_model)
+    dumped: List[str] = []
+    prev = None
     with open(a.pcap, "rb") as fh:
         for d, orig in read_pcap(fh):
             probe.feed(d, orig)
+            if left:
+                got = dump_line(d, orig, probe.stations, want, prev)
+                if got:
+                    dumped.append(got[0])
+                    prev = got[1] if got[1] is not None else prev
+                    left -= 1
     probe.flush()
     snap = probe.snapshot()
     if a.json:
@@ -955,7 +1039,11 @@ def main(argv=None):
     print(summary(snap))
     for n in notes(snap):
         print("NOTE: " + n)
-    print(json.dumps(snap))
+    if a.dump:
+        print(f"\nfirst {len(dumped)} records from {want}:")
+        print(f"{'TSFT us':>14} {'dt us':>9} {'from':<8} {'frame':<11} {'octets':>5} {'seq':>5}   "
+              f"{'A-MPDU ref/flags':>13} {'PHY':<11}")
+        print("\n".join(dumped) if dumped else "  (none)")
 
 
 if __name__ == "__main__":

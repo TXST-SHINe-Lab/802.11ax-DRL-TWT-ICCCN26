@@ -32,8 +32,10 @@ Two limits come from the stations and the chip, not from the probe:
 | `901-sta-probe.patch` | the driver patch: `sta_probe.h` (new), and additions to `mac.c`, `mac.h`, `debug.c` |
 | `sta_probe.h` | the probe's arithmetic, identical to the copy inside the patch; pure C, no kernel API |
 | `sta_probe_harness.c` | compiles `sta_probe.h` in userspace and prints exactly what the AP's debugfs file prints |
+| `deploy.sh` | installs the new driver on the AP and reboots it, after saving the AP's own driver; `rollback` puts that back |
 | `../ap_probe.py` | reads the AP's `sta_probe` file over ssh each epoch and prints the inputs (stdlib only) |
 | `../../tests/test_ap_probe.py` | checks the C arithmetic against the Python sniffer probe, and the reader end to end |
+| `../../tests/test_ap_deploy.py` | runs `deploy.sh` against a stand-in AP: install, rollback, a driver that won't load, and every refusal |
 
 ## How it was checked
 
@@ -65,15 +67,42 @@ find build_dir -path "*morse_driver*" -name morse.ko -path "*/.pkgdir/*"
 
 ## Deploy (Ahmed's call: it reloads the AP's driver)
 
-Loading a new driver drops every station until it rejoins, and rejoining stations get whatever TWT slot is free. So the bench's own rules apply:
+Find the module the build made, on the build machine:
 
-1. Keep the current module so it can be put back: `cp /lib/modules/$(uname -r)/morse.ko /root/morse.ko.9b8ffb8ca4e4` on the AP.
-2. Install the new `morse.ko` in its place, or flash the new image, and reboot the AP.
-3. Check the build: `ssh mmap cat /sys/module/morse/parameters/build_id` should print `f4c2883315aa`.
-4. Tell the bench's preflight to expect it: `EXPECT_DRIVER=f4c2883315aa ./scripts/preflight.sh` (preflight reads that variable).
-5. Push the schedule again. That's `./scripts/demo.sh config 1` for the standard bench, or the agent's config.
+```sh
+find ~/morse-openwrt-2.8.5-probe/openwrt/build_dir -path "*morse_driver*" -name morse.ko -path "*/.pkgdir/*"
+```
 
-**Rollback:** copy `/root/morse.ko.9b8ffb8ca4e4` back, reboot, and push the schedule again.
+Copy it to the bench host as `~/probe/morse.ko`, then run `deploy.sh` there:
+
+```sh
+~/probe/deploy.sh install ~/probe/morse.ko
+```
+
+It changes nothing on the AP until every check has passed:
+- the file carries build id `f4c2883315aa`;
+- it was built for the AP's kernel, with the same `vermagic` and dependencies as the AP's own driver;
+- the AP runs `9b8ffb8ca4e4`, so nobody else changed it;
+- there is room on the AP.
+
+Then it:
+1. saves the AP's own driver twice: as `/root/morse.ko.9b8ffb8ca4e4` on the AP, and in `~/probe/ap-driver-backup/` on the host;
+2. sends the new one and checks its checksum on the AP before putting it in place;
+3. reboots the AP and waits for it to go down and come back;
+4. checks the AP reports `f4c2883315aa`.
+
+Only `morse.ko` changes: the patch touches nothing in `dot11ah.ko`.
+
+The probe starts switched off, and a reboot switches it off again. If the AP ever stops answering after `ap_probe.py --enable`, power-cycle it: it comes back with the probe off, and `deploy.sh rollback` puts the old driver back.
+
+`deploy.sh rollback` puts the AP's own driver back the same way, and `deploy.sh status` says what the AP runs and where the saved copies are.
+
+The reboot drops every station until it rejoins, and rejoining stations get whatever TWT slot is free. So the bench's own rules apply afterwards, from the hardware repo:
+
+```sh
+./scripts/demo.sh config 1
+EXPECT_DRIVER=f4c2883315aa ./scripts/preflight.sh
+```
 
 ## Use
 
@@ -85,6 +114,7 @@ python3 ~/probe/ap_probe.py --roster config/stations.conf --enable --epochs 1
 
 `--enable` switches the probe on, which also clears its table; without it the reader only reads. The raw file is at `/sys/kernel/debug/ieee80211/phy*/morse/sta_probe`. It holds one line per transmitter, cumulative since the probe was switched on. Reading it never resets anything.
 
-To compare the AP's view with the air, run `live_probe.py` on the sniffer at the same time:
+The agent's inputs come from this file alone; the sniffer is not needed.
+To check the AP's numbers once against the air, run `live_probe.py` on the sniffer at the same time:
 - **Airtime** should agree closely, since both time PPDUs from the same rate codes.
 - **Frame counts** should agree to within what the sniffer misses.

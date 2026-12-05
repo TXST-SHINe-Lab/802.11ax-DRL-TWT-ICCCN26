@@ -407,3 +407,21 @@ def test_the_export_records_the_traffic_the_agent_trained_on():
     assert (t["num_sensors"], t["num_streams"], t["sensor_packet_bytes"]) == (4, 1, 200)
     assert abs(t["sensor_mean_kbps"] - 51.2) < 1e-9 and abs(t["stream_mean_kbps"] - 750.0) < 1e-9
     assert ea.training_traffic({}, 5) is None   # an unpatched build has no bench mix
+
+
+def test_a_killed_live_run_still_puts_cfg1_back(export, repo, tmp_path):
+    """SIGTERM, or SIGHUP from a closed terminal, ends like Ctrl-C: with cfg1 back."""
+    import signal
+    import time
+    _, path, _, _ = export
+    state, roster, r = repo
+    proc = subprocess.Popen([sys.executable, os.path.join(BENCH, "agent_runner.py"), "--agent", path, "--roster", roster,
+                             "--enable", "--epoch", "1.0", "--epochs", "20", "--live", "--yes", "--repo", r],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ))
+    deadline = time.time() + 60
+    while time.time() < deadline and not (state / "applied.log").exists():
+        time.sleep(0.1)
+    time.sleep(1.5)
+    proc.send_signal(signal.SIGHUP)
+    proc.wait(timeout=60)
+    assert applied_files(state)[0] == "warmup.conf" and applied_files(state)[-1] == "cfg1.conf"

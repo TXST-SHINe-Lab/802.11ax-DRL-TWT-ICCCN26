@@ -47,6 +47,7 @@ import math
 import operator
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -490,6 +491,15 @@ def main(argv=None):
     epochs = a.epochs or tl["num_epochs"]
     warmup = tl["warmup_steps"]
     stations = fp.stations_from_args(a.roster, a.sta)
+    # A closed terminal (SIGHUP) or a kill (SIGTERM) must still put the bench's schedule back:
+    # turn both into the same path as Ctrl-C, which ends in the restore below.
+    def _stop(signum, frame):
+        raise KeyboardInterrupt
+    for sig in ("SIGHUP", "SIGTERM"):
+        try:
+            signal.signal(getattr(signal, sig), _stop)
+        except (AttributeError, ValueError, OSError):
+            pass
     ap = lp.ApReader(a.host)
     ap.open()
     log = None
@@ -654,7 +664,10 @@ def main(argv=None):
             tail = ("" if a.live else " Nothing was applied: the AP still runs its own schedule.")
             print(f"\nthe agent picked: {ranked}.{tail}", file=sys.stderr)
     except KeyboardInterrupt:
-        print("\nstopped.", file=sys.stderr)
+        try:
+            print("\nstopped.", file=sys.stderr)
+        except OSError:  # the terminal may be gone
+            pass
     finally:
         if applier is not None and applier.history:
             ok, out = applier.apply(restore)

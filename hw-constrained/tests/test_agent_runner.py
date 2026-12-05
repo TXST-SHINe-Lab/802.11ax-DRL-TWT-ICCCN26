@@ -26,6 +26,7 @@ sys.path.insert(0, HW)
 sys.path.insert(0, BENCH)
 
 import agent_runner as ar  # noqa: E402
+import score_runs  # noqa: E402,F401
 import ap_observation as apo  # noqa: E402
 import hw_constraints as hwc  # noqa: E402
 
@@ -273,6 +274,8 @@ def test_dry_run_against_a_stand_in_ap(export, bench, capsys, tmp_path):
     assert "left out, not associated: sta6" in err and "agent check: 18/18" in err
     assert "Nothing is sent to the AP" in err and "warmup 1 of 2" in err
     recs = [json.loads(l) for l in open(log)]
+    assert recs[0]["header"] and recs[0]["mode"] == "dry"
+    recs = recs[1:]
     assert [r["applied"] for r in recs] == [False] * 3
     first, second = recs[0]["raw"], recs[1]["raw"]
     # decision 1 is ns-3's first observation: nothing accumulated, no deltas yet
@@ -351,6 +354,8 @@ def test_live_run_applies_warmup_then_the_agent_then_restores(export, repo, caps
         f = os.path.join(sched, f"decision_{d['decision']:02d}.conf")
         assert [l.split() for l in open(f) if not l.startswith("#")] == [[str(x) for x in w] for w in d["would_set"]]
     recs = [json.loads(l) for l in open(log)]
+    assert recs[0]["header"] and recs[0]["mode"] == "live"
+    recs = recs[1:]
     first, second = recs[0], recs[1]
     assert abs(first["raw"][7] - 60160 / 102400) < 1e-12          # duty: the warmup schedule it wrote
     d1 = second["duty_in_force"][0]
@@ -428,3 +433,100 @@ def test_a_killed_live_run_still_puts_cfg1_back(export, repo, tmp_path):
     proc.send_signal(signal.SIGHUP)
     proc.wait(timeout=60)
     assert applied_files(state)[0] == "warmup.conf" and applied_files(state)[-1] == "restore_cfg1.conf"
+
+
+def test_a_fixed_schedule_episode_runs_like_the_agents(export, repo, capsys, tmp_path):
+    data, path, _, _ = export
+    state, roster, r = repo
+    log = tmp_path / "fixed.jsonl"
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "2", "--fixed", "9,13",
+             "--yes", "--repo", r, "--log", str(log)])
+    out, err = capsys.readouterr()
+    assert applied_files(state) == ["warmup.conf", "decision_01.conf", "decision_02.conf", "restore_cfg1.conf"]
+    want = [[n, str(w), str(i), str(d)] for n, w, i, d in ar.schedule_lines(data, [9, 13], STAS[:5])]
+    sched = os.path.splitext(str(log))[0] + "_schedules"
+    for k in (1, 2):
+        assert [l.split() for l in open(os.path.join(sched, f"decision_{k:02d}.conf")) if not l.startswith("#")] == want
+    recs = [json.loads(l) for l in open(log)]
+    assert recs[0]["header"] and recs[0]["mode"] == "fixed" and recs[0]["fixed"] == [9, 13]
+    decided = [r_ for r_ in recs if "decision" in r_]
+    assert all(r_["action"] == [9, 13] and r_["mode"] == "fixed" and len(r_["agent_action"]) == 2 for r_ in decided)
+    assert "fixed schedule (9, 13)" in err and "the agent would pick" in err
+
+
+def test_fixed_refuses_an_illegal_or_unknown_schedule(export, repo, tmp_path):
+    data, path, _, _ = export
+    state, roster, r = repo
+    with pytest.raises(SystemExit) as e:
+        ar.main(["--agent", path, "--roster", roster, "--fixed", "0,0", "--yes", "--repo", r])
+    assert "not legal on the bench" in str(e.value)
+    with pytest.raises(SystemExit) as e:
+        ar.main(["--agent", path, "--roster", roster, "--fixed", "best", "--yes", "--repo", r])
+    assert "names no best fixed schedule" in str(e.value)
+    with_best = json.loads(json.dumps(data))
+    with_best["best_fixed"] = {"action": [8, 4], "wake_durations_ms": [20.0, 20.0], "ns3": {}}
+    p = tmp_path / "agent_best.json"
+    json.dump(with_best, open(p, "w"))
+    ar.main(["--agent", str(p), "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "1", "--fixed", "best",
+             "--yes", "--repo", r, "--log", str(tmp_path / "b.jsonl")])
+    recs = [json.loads(l) for l in open(tmp_path / "b.jsonl") if '"decision"' in l]
+    assert recs and all(r_["action"] == [8, 4] for r_ in recs)
+    assert not (state / "agreements.conf").exists() or applied_files(state)[-1] == "restore_cfg1.conf"
+
+
+def test_episodes_are_scored_from_the_logs(export, repo, tmp_path, capsys):
+    import score_runs as sr
+    _, path, _, _ = export
+    state, roster, r = repo
+    live, dry = tmp_path / "agent_1.jsonl", tmp_path / "cfg1_1.jsonl"
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "2", "--live", "--yes",
+             "--repo", r, "--log", str(live)])
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "3", "--log", str(dry)])
+    capsys.readouterr()
+    scores = {}
+    for p_ in (live, dry):
+        log = sr.read_log(str(p_))
+        scores[p_.name] = sr.score(log, sr.ICCCN_MODEL)
+    assert scores["agent_1.jsonl"]["label"] == "agent" and scores["cfg1_1.jsonl"]["label"] == "cfg1"
+    assert scores["agent_1.jsonl"]["epochs"] == 2 and scores["cfg1_1.jsonl"]["epochs"] == 2
+    # one station by hand: ns-3's current model on the logged air time and commanded windows
+    log = sr.read_log(str(live))
+    first, last = log["decisions"][0], log["final"]
+    tx = (last["inputs"][0]["airtime"] - first["inputs"][0]["airtime"]) / 1e6
+    awake, asleep = last["raw"][5] / 1000, last["raw"][6] / 1000
+    on = max(awake, tx)
+    e = 3.0 * (232 * tx + 50 * (on - tx) + 0.12 * (awake + asleep - on))
+    st = scores["agent_1.jsonl"]["stations"][0]
+    assert abs(st["energy_mj"] - e) < 1e-6 and st["delivered"] > 0
+    s = scores["agent_1.jsonl"]
+    assert abs(s["mj_per_packet"] - s["energy_mj"] / s["delivered"]) < 1e-9
+    sr.main([str(live), str(dry)])
+    out = capsys.readouterr().out
+    assert "agent" in out and "cfg1" in out and "mJ/packet" in out
+
+
+def test_older_logs_without_a_header_or_data_counts_still_score(export, repo, tmp_path, capsys):
+    """The lunch runs (runner c64625a) have no header; the first live run also no data counts."""
+    import score_runs as sr
+    _, path, _, _ = export
+    state, roster, r = repo
+    live, dry = tmp_path / "agent_9.jsonl", tmp_path / "cfg1_9.jsonl"
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "2", "--live", "--yes",
+             "--repo", r, "--log", str(live)])
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "3", "--log", str(dry)])
+    capsys.readouterr()
+    for p_, strip_counts in ((live, True), (dry, False)):
+        recs = [json.loads(l) for l in open(p_) if '"header"' not in l]
+        for r_ in recs:
+            r_.pop("mode", None)
+            r_.pop("agent_action", None)
+            for inp in r_.get("inputs", []):
+                if strip_counts:
+                    for k in ("data", "null", "unique", "never_heard", "ppdus"):
+                        inp.pop(k, None)
+        with open(p_, "w") as f:
+            f.writelines(json.dumps(r_) + "\n" for r_ in recs)
+    a_, d_ = (sr.score(sr.read_log(str(p_)), sr.ICCCN_MODEL) for p_ in (live, dry))
+    assert a_["label"] == "agent" and d_["label"] == "cfg1"
+    assert a_["delivered"] > 0 and any("QoS frames" in n for n in a_["notes"])   # fell back to data + null
+    assert d_["delivered"] > 0 and not d_["notes"]

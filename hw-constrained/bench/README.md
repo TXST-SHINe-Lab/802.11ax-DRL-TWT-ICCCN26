@@ -8,6 +8,7 @@ These tools run on the bench host (cnc-rpi), with the Python standard library al
 | `ap_probe.py` | Reads the AP's probe once per epoch and prints the agent's inputs 1–5 for each station. It reads the probe, mac80211's station dump and the TWT agreements in one ssh command, so all three describe the same moment. |
 | `export_agent.py` | On the training machine: packs a trained agent (LSTM-PPO-HW or MLP-PPO-HW) into one `agent.json`. That file holds its layers, its observation scaling, the action tables, the episode timeline and reference steps. |
 | `agent_runner.py` | On the bench host: runs the agent. Each epoch it builds the observation from the AP's probe, runs the agent and prints the schedule it picks. By default it is a **dry run** that sends nothing to the AP. `--live` applies the agent's schedules, which needs Ahmed's OK. |
+| `score_runs.py` | On the bench host: scores the runner's logs, one episode each. It reports packets delivered, an energy estimate from ns-3's own radio current model, and energy per packet, grouped by what ran (the agent, a fixed schedule, or cfg1). |
 | `frame_probe.py`, `live_probe.py` | The same inputs decoded from the sniffer's capture. The agent no longer reads them; they remain a way to check the AP's numbers against the air. |
 
 ## The agent on the bench (dry run)
@@ -79,6 +80,22 @@ Details:
 - **What the agent is told:** inputs 6–8 and 11–12 come from the schedule the runner wrote, as ns-3's came from the schedule it was told.
 - **Checks:** every epoch, the runner checks the AP's agreements against that schedule and reports how many stations hold it. If the driver refuses a schedule twice, the run stops and cfg1 goes back.
 - **Nobody else changes the schedule meanwhile.** That means no dashboard buttons and no `demo.sh config`.
+
+### Baselines and scores
+
+`--fixed S,A` runs the same live episode with one schedule every epoch instead of the agent's; `--fixed best` uses the best fixed legal schedule `best_fixed.py` found in ns-3. `export_agent.py` puts that schedule in `agent.json`. Each run asks for a typed `yes`, needs Ahmed's OK, and puts cfg1 back at the end. The agent still runs alongside, and its picks are logged.
+
+```sh
+python3 ~/probe/agent_runner.py --agent ~/probe/agent.json --roster config/stations.conf --fixed best
+python3 ~/probe/score_runs.py ~/probe/runs/*.jsonl
+```
+
+`score_runs.py` scores each log from its first decision, where ns-3's episode totals also start, to its last record:
+- **delivered:** distinct data packets the AP received;
+- **energy:** an estimate from ns-3's own radio current model (`twt-constants.h`), applied to the station's transmit time (the air time the AP measured), its commanded wake windows (idle current) and the rest of the episode (sleep current);
+- **mJ/packet:** energy divided by delivered packets.
+
+The energy estimate leaves out what a power meter would add: the processor, waking up, and listening outside the windows. So use it to compare episodes with each other, not as a measured value.
 
 ### The training traffic on the bench
 

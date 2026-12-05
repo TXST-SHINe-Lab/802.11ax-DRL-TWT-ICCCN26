@@ -118,6 +118,26 @@ def training_traffic(consts: Dict[str, float], num_sta: Optional[int]) -> Option
     return out
 
 
+def energy_model(consts: Dict[str, float]) -> Optional[Dict[str, float]]:
+    """ns-3's radio current model (twt-constants.h), for the bench's energy estimate."""
+    keys = {"idle_ma": "PHY_STATE_IDLE_MA", "cca_busy_ma": "PHY_STATE_CCA_BUSY_MA", "rx_ma": "PHY_STATE_RX_MA",
+            "tx_ma": "PHY_STATE_TX_MA", "sleep_ma": "PHY_STATE_SLEEP_MA", "voltage_v": "BATTERY_VOLTAGE_V"}
+    if not all(v in consts for v in keys.values()):
+        return None
+    return {k: float(consts[v]) for k, v in keys.items()}
+
+
+def best_fixed(path: str) -> Optional[Dict]:
+    """The best fixed legal schedule best_fixed.py found in ns-3, if it has been run."""
+    try:
+        d = json.load(open(path))
+    except (OSError, ValueError):
+        return None
+    top = (d.get("stage2") or [{}])[0]
+    return {"action": [int(d["schedule"]), int(d["assignment"])], "wake_durations_ms": d.get("wake_durations_ms"),
+            "ns3": {k: top.get(k) for k in ("mean_return", "std_return", "energy_mj", "packets_rx_ap")}}
+
+
 def find_obs_stats(given: Optional[str], run_dir: str) -> Optional[str]:
     """The run's obs_stats.json: as recorded (it may be relative to where training started)."""
     if not given:
@@ -273,6 +293,8 @@ def main(argv=None):
     p.add_argument("--obs-stats", default=None, help="obs_stats.json, if the run's config can't find it")
     p.add_argument("--out", default="agent.json")
     p.add_argument("--check-steps", type=int, default=10, help="steps per reference sequence")
+    p.add_argument("--best-fixed", default=os.path.join(_HW, "results", "best_fixed.json"),
+                   help="best_fixed.py's result, for agent_runner.py --fixed best")
     a = p.parse_args(argv)
 
     run = resolve_run(a.run)
@@ -383,6 +405,8 @@ def main(argv=None):
         "mapping": mappings(schedules, assignments, max_sta),
         "timeline": timeline,
         "traffic": traffic,
+        "energy_model": energy_model(consts),
+        "best_fixed": best_fixed(a.best_fixed),
         "checks": checks,
     }
     with open(a.out, "w") as f:
@@ -405,6 +429,12 @@ def main(argv=None):
               f"{t['num_streams']} (the stream)")
     elif traffic is None:
         print("  no bench traffic mix in twt-constants.h (HW_STREAM_RATE_KBPS): not the patched ns-3 build?")
+    bf = export["best_fixed"]
+    if bf:
+        print(f"  best fixed schedule in ns-3: {tuple(bf['action'])} (wake {bf['wake_durations_ms']} ms), "
+              "for agent_runner.py --fixed best")
+    else:
+        print(f"  no {a.best_fixed}: agent_runner.py --fixed needs the schedule given as S,A")
 
 
 if __name__ == "__main__":

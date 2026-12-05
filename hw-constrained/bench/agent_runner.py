@@ -16,6 +16,10 @@ Every schedule goes through the hardware repo's scripts/apply_twt_config.sh, the
 every other schedule change on the bench, so live/commanded_cfg (what twt_health.sh --repair
 enforces) always names the schedule in force.
 
+--fixed S,A (or --fixed best, the best fixed schedule best_fixed.py found in ns-3) runs the
+same live episode with that schedule every epoch instead of the agent's: a baseline, scored
+the same way (score_runs.py). The agent still runs alongside and its picks are logged.
+
 agent.json comes from export_agent.py on the machine that trained the agent (LSTM-PPO-HW or
 MLP-PPO-HW, whichever goes to the bench). Before acting,
 this replays the reference steps stored in it and stops if its own arithmetic does not give
@@ -436,10 +440,11 @@ def adopted(agreements: Dict[str, Tuple[int, int, int]], lines, slots) -> Dict[s
     return {name: agreements.get(mac) == (w, i, d) for (name, mac), (_, w, i, d) in zip(slots, lines)}
 
 
-def confirm(a, slots, warmup: int, epochs: int, epoch_s: float, restore: str) -> None:
+def confirm(a, slots, warmup: int, epochs: int, epoch_s: float, restore: str, fixed=None) -> None:
     minutes = (warmup + epochs + 1) * epoch_s / 60
+    what = f"fixed schedule {tuple(fixed)}" if fixed else "the agent's schedule"
     print(f"\nLIVE RUN on {a.host}: the AP's schedule changes for about {minutes:.0f} minutes.\n"
-          f"  {warmup} epochs on the training warmup schedule, then the agent's schedule every epoch for {epochs} "
+          f"  {warmup} epochs on the training warmup schedule, then {what} every epoch for {epochs} "
           f"epochs, one more epoch to see the last one, then {os.path.basename(restore)} back.\n"
           f"  Stations: {', '.join(n for n, _ in slots)}. Only with Ahmed's OK, and nobody else changing the "
           "schedule meanwhile (dashboard, demo.sh).", file=sys.stderr)
@@ -463,6 +468,9 @@ def main(argv=None):
     p.add_argument("--log", default=None, help="JSON lines file for every decision (default: beside agent.json)")
     p.add_argument("--check-only", action="store_true", help="check the agent file against its reference steps and stop")
     p.add_argument("--live", action="store_true", help="APPLY the agent's schedules (Ahmed's OK first); default: dry run")
+    p.add_argument("--fixed", default=None,
+                   help="S,A, or 'best' (ns-3's best fixed schedule): apply it every epoch instead of the agent's "
+                        "(a baseline episode; implies --live)")
     p.add_argument("--yes", action="store_true", help="with --live: start without asking")
     p.add_argument("--repo", default=".", help="the hardware repo, for scripts/apply_twt_config.sh (default: here)")
     p.add_argument("--restore", default="config/live/cfg1.conf",
@@ -490,6 +498,27 @@ def main(argv=None):
         raise SystemExit("STOP: this runner does not reproduce the trained policy; nothing was read from the AP.")
     if a.check_only:
         return
+    fixed: Optional[List[int]] = None
+    if a.fixed:
+        if a.fixed == "best":
+            bf = export.get("best_fixed")
+            if not bf:
+                raise SystemExit("agent.json names no best fixed schedule: export it again where "
+                                 "results/best_fixed.json exists, or give --fixed S,A.")
+            fixed = [int(v) for v in bf["action"]]
+        else:
+            try:
+                fixed = [int(v) for v in a.fixed.split(",")]
+            except ValueError:
+                fixed = []
+            if len(fixed) != 2:
+                raise SystemExit(f"--fixed takes S,A (for example 9,13) or best, not {a.fixed!r}")
+        if not (0 <= fixed[0] < agent.dims[0] and 0 <= fixed[1] < agent.dims[1]):
+            raise SystemExit(f"--fixed {fixed[0]},{fixed[1]} is outside the action tables {agent.dims}")
+        if agent.masked[fixed[0]]:
+            raise SystemExit(f"schedule {fixed[0]} is not legal on the bench (a window over "
+                             f"{export['hardware']['max_sp_ms']} ms)")
+        a.live = True
 
     epoch_s = a.epoch or tl["epoch_s"]
     epochs = a.epochs or tl["num_epochs"]
@@ -543,11 +572,16 @@ def main(argv=None):
                                  "hardware repo, or pass --repo.")
             if not os.path.isfile(restore):
                 raise SystemExit(f"no {restore} to put back at the end; pass --restore.")
-            confirm(a, slots, warmup, epochs, epoch_s, restore)
+            confirm(a, slots, warmup, epochs, epoch_s, restore, fixed)
         log_path = a.log or os.path.join(os.path.dirname(os.path.abspath(a.agent)),
                                          time.strftime("agent_run_%Y%m%d_%H%M%S.jsonl"))
         log = open(log_path, "a")
-        mode = "LIVE run" if a.live else "dry run"
+        log.write(json.dumps({"header": True, "mode": "fixed" if fixed else ("live" if a.live else "dry"),
+                              "fixed": fixed, "slots": [n for n, _ in slots], "epoch_s": epoch_s, "warmup": warmup,
+                              "epochs": epochs, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "driver_build": build,
+                              "agent": {"run": src.get("run_name"), "model_sha256": src["model_sha256"]},
+                              "energy_model": export.get("energy_model"), "traffic": export.get("traffic")}) + "\n")
+        mode = ("LIVE run, fixed schedule " + str(tuple(fixed))) if fixed else ("LIVE run" if a.live else "dry run")
         print(f"{mode} on {a.host} (driver {build}): {warmup} warmup epochs, then {epochs} decisions, "
               f"{epoch_s:.2f} s apart. " + ("" if a.live else "Nothing is sent to the AP. ") + f"Log: {log_path}",
               file=sys.stderr)
@@ -623,8 +657,11 @@ def main(argv=None):
                 agent.reset()
             logits, action = agent.step(net)
             probs = agent.probabilities(logits)
+            agent_action = action
+            if fixed:  # a baseline: the fixed schedule goes on the AP; the agent's pick is only logged
+                action = list(fixed)
             lines = schedule_lines(export, action, slots)
-            picks[tuple(action)] = picks.get(tuple(action), 0) + 1
+            picks[tuple(agent_action)] = picks.get(tuple(agent_action), 0) + 1
 
             print(f"\n=== decision {decision} of {epochs}, {time.time() - t0:.0f} s after start ===", file=sys.stderr)
             print("\n".join(table(real, raw, slots, [r["bsr"] is None for r in real])), file=sys.stderr)
@@ -636,11 +673,17 @@ def main(argv=None):
             far = outliers(net, slots, agent.clip)
             if far:
                 print(f"far outside training (scaled input beyond +-5): {'; '.join(far)}", file=sys.stderr)
-            print(f"agent picks {describe(export, action, probs)}", file=sys.stderr)
+            if fixed:
+                print(f"fixed schedule {tuple(fixed)}; the agent would pick {describe(export, agent_action, probs)}",
+                      file=sys.stderr)
+            else:
+                print(f"agent picks {describe(export, action, probs)}", file=sys.stderr)
             applied, apply_out = False, ""
             if a.live:
                 path = applier.write(f"decision_{decision:02d}", lines,
-                                     f"decision {decision}: action {tuple(action)}, agent {src.get('run_name')}")
+                                     f"decision {decision}: action {tuple(action)}, "
+                                     + (f"fixed (agent would pick {tuple(agent_action)})" if fixed
+                                        else f"agent {src.get('run_name')}"))
                 applied, apply_out = applier.apply(path)
                 if applied:
                     commanded = lines
@@ -649,7 +692,8 @@ def main(argv=None):
             print(f"  next best:  {runner_up(probs, action)}", file=sys.stderr)
             record = {"decision": decision, "seconds": round(time.time() - t0, 1), "wall_time": round(time.time(), 3),
                       "slots": [n for n, _ in slots], "inputs": real, "raw": raw[:len(slots) * F],
-                      "net": net[:len(slots) * F], "logits": logits, "action": action,
+                      "net": net[:len(slots) * F], "logits": logits, "action": action, "agent_action": agent_action,
+                      "mode": "fixed" if fixed else ("live" if a.live else "dry"),
                       "p_schedule": probs[0], "p_assignment": probs[1],
                       "would_set": [list(x) for x in lines], "applied": applied, "elapsed_ms": elapsed_ms,
                       "duty_in_force": in_force if decision > 1 else duty, "adopted": took_up,
@@ -665,8 +709,12 @@ def main(argv=None):
                 raise SystemExit(f"could not apply decision {decision}'s schedule; stopping the live run:\n{apply_out}")
         if picks:
             ranked = ", ".join(f"({s}, {a_}) x{c}" for (s, a_), c in sorted(picks.items(), key=lambda t: -t[1]))
-            tail = ("" if a.live else " Nothing was applied: the AP still runs its own schedule.")
-            print(f"\nthe agent picked: {ranked}.{tail}", file=sys.stderr)
+            if fixed:
+                print(f"\nfixed schedule {tuple(fixed)} every epoch; the agent would have picked: {ranked}.",
+                      file=sys.stderr)
+            else:
+                tail = ("" if a.live else " Nothing was applied: the AP still runs its own schedule.")
+                print(f"\nthe agent picked: {ranked}.{tail}", file=sys.stderr)
     except KeyboardInterrupt:
         try:
             print("\nstopped.", file=sys.stderr)

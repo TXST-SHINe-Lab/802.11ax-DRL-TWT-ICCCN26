@@ -34,6 +34,12 @@ import frame_probe as fp  # noqa: E402
 import live_probe as lp  # noqa: E402
 
 DEBUGFS = "D=$(ls -d /sys/kernel/debug/ieee80211/*/morse 2>/dev/null | head -1); cat $D/sta_probe"
+# The probe, mac80211's station dump and the TWT agreements in ONE command, so all three are
+# read at the same moment. Read one after the other, a station's whole TWT burst can land
+# between two of them, and the counters disagree by that burst (seen: 96 frames on sta4).
+STATIONS_MARK, AGREEMENTS_MARK = "@@STATIONS", "@@AGREEMENTS"
+READ_ALL = (DEBUGFS + f"; echo {STATIONS_MARK}; iw dev wlan0 station dump; echo {AGREEMENTS_MARK}; "
+            "cat $D/twt_sta_agreements 2>/dev/null")
 PARAM = "/sys/module/morse/parameters/sta_probe"
 BUILD = "cat /sys/module/morse/parameters/build_id"
 
@@ -68,6 +74,13 @@ def parse_dump(text: str) -> Dict:
             row["preamble"] = pre
             out["stations"][t[0].lower()] = row
     return out
+
+
+def split_all(text: str):
+    """READ_ALL's output -> (probe file, station dump, agreements); the last two may be empty."""
+    probe, _, rest = text.partition(STATIONS_MARK)
+    stations, _, agreements = rest.partition(AGREEMENTS_MARK)
+    return probe, stations, agreements
 
 
 def snapshot(base: Dict, now: Dict, stations: Dict[str, str], ap_rx: Optional[Dict[str, int]] = None,
@@ -164,9 +177,13 @@ def notes(snap: Dict) -> List[str]:
         if s["ppdus_untimed"]:
             out.append(f"{n}: {s['ppdus_untimed']} PPDUs used a rate with no defined S1G duration and are not in "
                        "its air time.")
+        # mac80211 counts every frame it accepts from the station, null frames included, after
+        # dropping repeated copies: the probe's distinct data frames plus its null and management
+        # frames. On the bench they agreed exactly for every station read in one go.
         rx = s.get("ap_rx_packets")
-        if rx and abs(s["unique_msdus"] - rx) > max(3, 0.02 * rx):
-            out.append(f"{n}: the probe saw {s['unique_msdus']} distinct data frames, mac80211 counted {rx}.")
+        mine = s["unique_msdus"] + s["null_frames"] + s["mgmt_frames"]
+        if rx is not None and abs(mine - rx) > max(3, 0.02 * rx):
+            out.append(f"{n}: the probe saw {mine} frames (distinct data + null + management), mac80211 counted {rx}.")
     if snap["capture"]["table_full"]:
         out.append(f"{snap['capture']['table_full']} frames came from addresses the probe's 32-entry table had "
                    "no room for.")
@@ -195,33 +212,35 @@ def main(argv=None):
                 raise SystemExit(f"could not switch the probe on: the driver on {a.host} (build {build}) has no "
                                  "sta_probe parameter. It needs 901-sta-probe.patch (bench/ap-probe/README.md).")
             print(f"probe switched on (table cleared) on {a.host}", file=sys.stderr)
-        text = ap.run(DEBUGFS)
-        if not text or "# sta_probe" not in text:
+        text = ap.run(READ_ALL)
+        probe, dump, _ = split_all(text or "")
+        if "# sta_probe" not in probe:
             raise SystemExit(f"no sta_probe file on {a.host}: its driver (build {build}) is not the patched one. "
                              "Deploy 901-sta-probe.patch first (bench/ap-probe/README.md).")
-        base = parse_dump(text)
+        base = parse_dump(probe)
         if not base["enabled"]:
             raise SystemExit(f"the probe on {a.host} is off. Run again with --enable (that clears it), or on the AP: "
                              f"echo 1 > {PARAM}")
-        ap_rx_base = ap.read()
+        ap_rx_base = lp.parse_station_dump(dump)
         t0 = time.time()
         print(f"reading {a.host} every {a.epoch:.0f} s ...", file=sys.stderr)
         done = 0
         while a.epochs == 0 or done < a.epochs:
             time.sleep(max(0.0, t0 + a.epoch * (done + 1) - time.time()))
-            text = ap.run(DEBUGFS)
-            if not text:
+            text = ap.run(READ_ALL)
+            probe, dump, _ = split_all(text or "")
+            if "# sta_probe" not in probe:
                 print(f"NOTE: could not read the probe on {a.host} this epoch.", file=sys.stderr)
                 done += 1
                 continue
-            now = parse_dump(text)
+            now = parse_dump(probe)
             if now["glob"].get("frames", 0) < base["glob"].get("frames", 0):
                 print("NOTE: the probe's table was cleared since the last read (re-enabled?); starting over.",
                       file=sys.stderr)
-                base, ap_rx_base, t0, done = now, ap.read(), time.time(), 0
+                base, ap_rx_base, t0, done = now, lp.parse_station_dump(dump), time.time(), 0
                 continue
             done += 1
-            snap = snapshot(base, now, stations, ap.read(), ap_rx_base)
+            snap = snapshot(base, now, stations, lp.parse_station_dump(dump), ap_rx_base)
             snap.update(epoch=done, seconds=round(time.time() - t0, 1), wall_time=round(time.time(), 3))
             print(f"\n=== epoch {done} ===", file=sys.stderr)
             print(summary(snap, snap["seconds"]), file=sys.stderr)

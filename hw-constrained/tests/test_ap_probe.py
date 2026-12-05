@@ -170,10 +170,11 @@ echo "$*" >> {log}
 for x in "$@"; do [ "$x" = -O ] || [ "$x" = -N ] && exit 0; done
 cmd="${{@: -1}}"
 case "$cmd" in
+  *@@STATIONS*) k=$(cat {n} 2>/dev/null || echo 0); echo $((k+1)) > {n}; cat {tmp_path}/d$(( k > 0 ? 1 : 0 ))
+                echo @@STATIONS; printf 'Station {S1} (on wlan0)\\n\\trx packets:\\t%d\\n' $(( k * 1200 ))
+                echo @@AGREEMENTS ;;
   *build_id*) echo f4c2883315aa ;;
   "echo 1 > /sys/module/morse/parameters/sta_probe") exit 0 ;;
-  *sta_probe) k=$(cat {n} 2>/dev/null || echo 0); echo $((k+1)) > {n}; cat {tmp_path}/d$(( k > 0 ? 1 : 0 )) ;;
-  "iw dev wlan0 station dump") printf 'Station {S1} (on wlan0)\\n\\trx packets:\\t%d\\n' $(( $(cat {n} 2>/dev/null || echo 0) * 100 )) ;;
   *) exit 1 ;;
 esac
 """)

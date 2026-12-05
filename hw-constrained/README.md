@@ -25,6 +25,7 @@ simulation, file protocol, reward function and action tables unchanged.
 | `analyze.py` | Every ns-3 table, the learning-curve figure, IQM with bootstrap CIs, probability of improvement, sample efficiency, consistency, the H1 verdict and the run to take to the bench. |
 | `run_eda.sh` | Ahmed's EDA (steps 1, 3, 4, 5) in parallel, for the bench reward constants. |
 | `ns3-patch/apply_hw_patch.py` | Puts ns-3 in the bench configuration: 5 STAs (4 sensors + 1 steady stream), epoch length, episode length, legal-only EDA sampling, and a fix so the AP's received-packet counter works. |
+| `bench/` | On the HaLow bench: the AP driver probe that measures the agent's inputs inside the AP, and the agent itself as a dry run on those measurements (stdlib only, on the bench host). See `bench/README.md`. |
 | `testing/mock_ns3_runner.py` | **Test only.** A toy stand-in for ns-3 that speaks the same file protocol. Never report numbers from it. |
 | `tests/` | 32 tests. |
 

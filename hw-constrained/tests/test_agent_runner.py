@@ -1,0 +1,295 @@
+"""bench/export_agent.py and bench/agent_runner.py.
+
+A freshly initialised LSTM agent of the trained architecture is saved as a train_hw.py run
+(model, VecNormalize statistics, obs_stats.json, config.json), exported, and then:
+  * the stdlib runner must reproduce SB3's actions and logits on the export's reference steps;
+  * its observation must equal ap_observation.APObservationBuilder's for the same inputs;
+  * a whole dry run against a stand-in AP (an `ssh` on PATH serving the probe, the station
+    dump and the TWT agreements) must decide every epoch and send nothing to the AP.
+"""
+
+import base64
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+th = pytest.importorskip("torch")
+pytest.importorskip("sb3_contrib")
+
+HW = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BENCH = os.path.join(HW, "bench")
+sys.path.insert(0, HW)
+sys.path.insert(0, BENCH)
+
+import agent_runner as ar  # noqa: E402
+import ap_observation as apo  # noqa: E402
+import hw_constraints as hwc  # noqa: E402
+
+KVER_BUILD = "f4c2883315aa"
+STAS = [("sta1", "28:d0:43:80:fb:5d"), ("sta2", "28:d0:43:80:fd:2e"), ("sta3", "28:d0:43:80:f6:8c"),
+        ("sta4", "28:d0:43:80:fe:25"), ("sta5", "28:d0:43:80:f8:81"), ("sta6", "28:d0:43:80:fc:ff")]
+
+
+@pytest.fixture(scope="module", params=["lstm", "mlp"])
+def export(request, tmp_path_factory):
+    import gymnasium as gym
+    import torch.nn as nn
+    from gymnasium import spaces
+    from sb3_contrib import MaskablePPO, RecurrentPPO
+    from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+
+    from masked_lstm_policy import MaskedRecurrentActorCriticPolicy
+
+    sys.path.insert(0, os.path.join(os.path.dirname(HW), "ppo-sb3-scripts"))
+    from train_ppo_V1 import EnhancedFeatureExtractor
+    algo = request.param
+
+    class Blank(gym.Env):
+        observation_space = spaces.Box(-np.inf, np.inf, shape=(apo.MAX_STA * apo.PER_STA_FEATURES,), dtype=np.float32)
+        action_space = spaces.MultiDiscrete([hwc.num_schedules(), hwc.num_assignments()])
+
+        def reset(self, seed=None, options=None):
+            return np.zeros(self.observation_space.shape, np.float32), {}
+
+        def step(self, action):
+            return np.zeros(self.observation_space.shape, np.float32), 0.0, False, True, {}
+
+    run = tmp_path_factory.mktemp("run")
+    venv = VecNormalize(DummyVecEnv([Blank]), clip_obs=10.0)
+    rng = np.random.default_rng(1)
+    venv.obs_rms.mean = rng.normal(0, 0.5, apo.MAX_STA * 13)
+    venv.obs_rms.var = rng.uniform(0.2, 3.0, apo.MAX_STA * 13)
+    th.manual_seed(3)
+    if algo == "lstm":  # as train_hw.py builds each agent
+        model = RecurrentPPO(MaskedRecurrentActorCriticPolicy, venv, n_steps=8, seed=3, device="cpu",
+                             policy_kwargs=dict(lstm_hidden_size=256, n_lstm_layers=1, shared_lstm=False,
+                                                enable_critic_lstm=True, net_arch=dict(pi=[256, 256], vf=[256, 256]),
+                                                action_mask=hwc.multidiscrete_action_mask().tolist()))
+    else:
+        model = MaskablePPO("MlpPolicy", venv, n_steps=8, seed=3, device="cpu",
+                            policy_kwargs=dict(features_extractor_class=EnhancedFeatureExtractor,
+                                               features_extractor_kwargs=dict(features_dim=256),
+                                               net_arch=dict(pi=[256, 256], vf=[256, 256]), activation_fn=nn.GELU,
+                                               ortho_init=True))
+    with th.no_grad():  # weights big enough that the heads have clear favourites
+        for p in model.policy.parameters():
+            p.mul_(3.0)
+    model.save(str(run / "model_final.zip"))
+    venv.save(str(run / "vecnormalize.pkl"))
+    stats = run / "obs_stats.json"
+    apo.FixedZScore(np.array([0.0, 4e5, 30, 900, 3e8, 1e5, 4e5, 0.3, 900, 4e4, 7e3, 2e4, 100.0]),
+                    np.array([1.0, 3e5, 40, 800, 2e8, 8e4, 3e5, 0.2, 800, 3e4, 5e3, 1e4, 90.0])).save(str(stats))
+    json.dump({"run_name": f"test_{algo}", "args": {"algo": algo, "obs_stats": str(stats), "warmup_steps": 2,
+                                                 "num_epochs": 3, "epoch_s": 25.0, "wake_interval_ms": 102.4}},
+              open(run / "config.json", "w"))
+    out = run / "agent.json"
+    r = subprocess.run([sys.executable, os.path.join(BENCH, "export_agent.py"), "--run", str(run), "--out", str(out),
+                        "--check-steps", "6"], capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stderr
+    return json.load(open(out)), str(out), model, venv
+
+
+def test_the_runner_reproduces_the_trained_policy(export):
+    data, _, _, _ = export
+    ok, total, d_in, d_logit = ar.Agent(data).self_check()
+    assert total == sum(len(c["actions"]) for c in data["checks"]) > 0
+    assert ok == total and d_in < 1e-5 and d_logit < 1e-4
+
+
+def test_a_damaged_agent_file_is_refused(export, tmp_path):
+    data, _, _, _ = export
+    broken = json.loads(json.dumps(data))
+    # Push a legal schedule the policy did not pick at the first reference step to the top.
+    picked = data["checks"][0]["actions"][0][0]
+    other = next(k for k in range(2, 20) if k != picked)
+    b = broken["policy"]["ops"][-1]["b"]  # the action head
+    vals = np.frombuffer(base64.b64decode(b["f32"]), dtype="<f4").copy()
+    vals[other] += 1e3
+    b["f32"] = base64.b64encode(vals.astype("<f4").tobytes()).decode()
+    path = tmp_path / "broken.json"
+    json.dump(broken, open(path, "w"))
+    with pytest.raises(SystemExit) as e:
+        ar.main(["--agent", str(path), "--check-only"])
+    assert "does not reproduce the trained policy" in str(e.value)
+
+
+def test_runner_decisions_match_sb3_on_live_like_inputs(export):
+    """Inputs the bench will produce, through both pipelines: same actions, same logits."""
+    data, _, model, venv = export
+    agent = ar.Agent(data)
+    fz = apo.FixedZScore(np.array(data["fixed_zscore"]["mean"]), np.array(data["fixed_zscore"]["std"]))
+    rng = np.random.default_rng(5)
+    state, start = None, np.ones((1,), dtype=bool)
+    for t in range(8):
+        raw = np.zeros(agent.dim, np.float32)
+        raw[: 5 * 13] = np.abs(rng.normal(1.0, 1.0, 5 * 13)) * np.tile(fz.mean + fz.std, 5)
+        z = fz(raw, 5)
+        net = venv.normalize_obs(z[None, :]).astype(np.float32)
+        if data["policy"]["algo"] == "lstm":
+            want, state = model.policy.predict(net, state=state, episode_start=start, deterministic=True)
+        else:
+            want, _ = model.predict(net, action_masks=hwc.multidiscrete_action_mask()[None, :], deterministic=True)
+        start = np.zeros((1,), dtype=bool)
+        _, mine = agent.scale(raw.tolist(), 5)
+        assert np.allclose(mine, net[0], atol=1e-5)
+        _, action = agent.step(mine)
+        assert action == [int(v) for v in np.asarray(want).reshape(-1)]
+
+
+def test_queue_size_stand_in_feeds_the_network_its_training_average(export):
+    data, _, _, _ = export
+    agent = ar.Agent(data)
+    raw = [100.0] * agent.dim
+    _, net = agent.scale(raw, 5, neutral=[i * 13 for i in range(5)])
+    assert all(abs(net[i * 13]) < 1e-6 for i in range(5)) and any(abs(net[i * 13 + 1]) > 1e-3 for i in range(5))
+
+
+def test_bench_observation_matches_the_training_builder():
+    """Same AP counters and the same commanded windows give the same 13 numbers per station."""
+    slots = STAS[:5]
+    action = (9, 12)
+    dur = apo.commanded_durations_ms(action, 5)
+    agreements = {m: (0, 102400, int(round(d * 1000))) for (_, m), d in zip(slots, dur)}
+
+    def realistic(t):
+        return [{"bsr": 3.0, "airtime": 1e4 * t * (i + 1), "errors": 2.0 * t, "frames": 90.0 * t * (i + 1),
+                 "last": 9.216e6 + t * 25e6 - i * 1e5, "qos": 88.0 * t * (i + 1)} for i in range(5)]
+
+    def env(t):
+        return {"num_sta": 5, "simulation_time_sec": 9.216 + t * 24.9856,
+                "sta_observations": [{"realistic": {"bsr_queue_ac_be": r["bsr"], "airtime_used_us": r["airtime"],
+                                                    "fcs_error_count": r["errors"], "rx_fragment_count": r["frames"],
+                                                    "last_rx_timestamp_us": r["last"],
+                                                    "packets_received_at_ap": r["qos"]},
+                                      "oracle": {"awake_time_ms": 1e9}} for r in realistic(t)]}
+
+    builder = apo.APObservationBuilder(max_sta=apo.MAX_STA)
+    bench = ar.BenchObservation(slots, apo.MAX_STA, 9.216e6)
+    duty = bench.duties(agreements, slots)
+    want = builder.reset(env(2), action)
+    got = bench.first(realistic(2), duty)
+    assert np.allclose(got, want, rtol=1e-6)
+    for t in (3, 4):
+        want = builder.update(env(t - 1), env(t), action)
+        got = bench.update(realistic(t), 24.9856 * 1000, duty)
+        assert np.allclose(got, want, rtol=1e-6)
+
+
+def test_the_agents_action_becomes_the_bench_schedule(export):
+    data, _, _, _ = export
+    lines = ar.schedule_lines(data, [9, 12], STAS[:5])
+    assert lines == [("sta1", 0, 102400, 15104), ("sta2", 17000, 102400, 15104), ("sta3", 0, 102400, 15104),
+                     ("sta4", 17000, 102400, 15104), ("sta5", 0, 102400, 15104)]
+
+
+def test_agreements_parse_like_the_bench_scripts():
+    text = ("TWT Agreements for Requester: 28:d0:43:80:fb:5d, Responder: 0c:bf:74:00:0b:a3\n"
+            "\tFlow ID: 0, Wake Interval: 1000000 us, Wake Time: 0 us, Wake Duration: 65280 us, State 5\n"
+            "\tFlow ID: 1, Wake Interval: 0 us, Wake Time: 0 us, Wake Duration: 0 us, State 0\n"
+            "TWT Agreements for Requester: 28:D0:43:80:FD:2E, Responder: 0c:bf:74:00:0b:a3\n"
+            "\tFlow ID: 0, Wake Interval: 1000000 us, Wake Time: 166000 us, Wake Duration: 65280 us, State 5\n")
+    assert ar.parse_agreements(text) == {"28:d0:43:80:fb:5d": (0, 1000000, 65280),
+                                         "28:d0:43:80:fd:2e": (166000, 1000000, 65280)}
+
+
+FAKE_AP = r'''#!/usr/bin/env python3
+import os, sys, time
+state = __STATE__
+args = sys.argv[1:]
+open(os.path.join(state, "log"), "a").write(" ".join(args) + "\n")
+if "-O" in args or "-N" in args:
+    sys.exit(0)
+if os.path.exists(os.path.join(state, "unreachable")):
+    sys.exit(255)
+cmd = args[-1]
+on = os.path.join(state, "on")
+if "build_id" in cmd and "@@" not in cmd:
+    print("f4c2883315aa"); sys.exit(0)
+if cmd.startswith("echo 1 >"):
+    open(on, "w").write(str(time.time())); sys.exit(0)
+if "@@STATIONS" in cmd:
+    t0 = float(open(on).read()) if os.path.exists(on) else time.time()
+    T = (time.time() - t0) * 25.0 / 0.25          # bench seconds: one 25 s epoch per 0.25 s
+    clock = int(1e6 * (1000 + T))
+    rows = []
+    stas = __STAS__
+    for i, (name, mac) in enumerate(stas[:5]):
+        k = i + 1
+        good = int(88 * T * k / 3); data = int(86 * T * k / 3); null = good - data
+        rows.append(f"{mac} {good} 0 {int(38000 * T * k / 3)} {clock - 170000 * i} -1 0 {data} {null} 0 0 "
+                    f"{int(T / 2)} {int(17 * T)} {int(88 * T)} 0 {data} {int(14 * T)} 1/3/7/1")
+    frames = sum(int(r.split()[1]) for r in rows)
+    print("# driver build f4c2883315aa")
+    print(f"# sta_probe {1 if os.path.exists(on) else 0} frames {frames} ndp 0 beacons 0 pv1 0 no_addr 0 table_full 0 clock_us {clock}")
+    print("# mac good err airtime_us last_rx_us bsr_be qs_frames data null mgmt ctrl retries ppdus mpdus untimed unique gaps last_rate")
+    print("\n".join(rows))
+    print("@@STATIONS")
+    for name, mac in stas[:5]:
+        print(f"Station {mac} (on wlan0)\n\trx packets:\t{int(88 * T)}")
+    print("@@AGREEMENTS")
+    print("wlan0:")
+    for i, (name, mac) in enumerate(stas):
+        print(f"TWT Agreements for Requester: {mac}, Responder: 0c:bf:74:00:0b:a3")
+        print(f"\tFlow ID: 0, Wake Interval: 1000000 us, Wake Time: {166000 * i} us, Wake Duration: 65280 us, State 5")
+    sys.exit(0)
+sys.exit(1)
+'''
+
+
+@pytest.fixture
+def bench(tmp_path, monkeypatch):
+    state = tmp_path / "ap"
+    state.mkdir()
+    ssh = tmp_path / "ssh"
+    ssh.write_text(FAKE_AP.replace("__STATE__", repr(str(state))).replace("__STAS__", repr(STAS)))
+    ssh.chmod(0o755)
+    roster = tmp_path / "stations.conf"
+    roster.write_text("".join(f"{n} {m} /dev/null 0 192.168.1.{100 + i}\n" for i, (n, m) in enumerate(STAS)))
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    return state, str(roster)
+
+
+def test_dry_run_against_a_stand_in_ap(export, bench, capsys, tmp_path):
+    _, path, _, _ = export
+    state, roster = bench
+    log = tmp_path / "run.jsonl"
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--log", str(log)])
+    out, err = capsys.readouterr()
+    decisions = [json.loads(l) for l in out.splitlines() if l.startswith("{")]
+    assert [d["decision"] for d in decisions] == [1, 2, 3]
+    assert all(len(d["would_set"]) == 5 for d in decisions)
+    assert "left out, not associated: sta6" in err and "agent check: 18/18" in err
+    assert "Nothing is sent to the AP" in err and "warmup 1 of 2" in err
+    recs = [json.loads(l) for l in open(log)]
+    assert [r["applied"] for r in recs] == [False] * 3
+    first, second = recs[0]["raw"], recs[1]["raw"]
+    # decision 1 is ns-3's first observation: nothing accumulated, no deltas yet
+    assert all(first[i * 13 + k] == 0.0 for i in range(5) for k in (5, 6, 9, 10, 11, 12))
+    assert abs(first[7] - 0.06528) < 1e-9                             # cfg1: 65.28 ms every 1 s
+    assert abs(second[5] - 0.06528 * recs[1]["elapsed_ms"]) < 1e-6    # awake time from the agreement
+    assert second[9] > 0 and second[12] > 0                          # air time and packets grew
+    assert all(abs(n) < 1e-6 for n in (recs[0]["net"][i * 13] for i in range(5)))  # queue size stand-in
+    assert recs[0]["raw"][4] > 9.216e6                               # last heard on the episode's clock
+    sent = open(state / "log").read()
+    assert "twt_ap_update" not in sent and sent.count("echo 1 >") == 1   # only the probe switch
+
+
+def test_dry_run_refuses_a_probe_that_is_off(export, bench):
+    _, path, _, _ = export
+    _, roster = bench
+    with pytest.raises(SystemExit) as e:
+        ar.main(["--agent", path, "--roster", roster, "--epoch", "0.25"])
+    assert "--enable" in str(e.value)
+
+
+def test_an_unreachable_ap_is_called_unreachable(export, bench):
+    _, path, _, _ = export
+    state, roster = bench
+    (state / "unreachable").touch()
+    with pytest.raises(SystemExit) as e:
+        ar.main(["--agent", path, "--roster", roster, "--epoch", "0.25"])
+    assert "cannot reach the AP" in str(e.value) and "cable and power" in str(e.value)

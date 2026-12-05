@@ -7,7 +7,7 @@ These tools run on the bench host (cnc-rpi), with the Python standard library al
 | `ap-probe/` | The AP driver patch (`901-sta-probe.patch`) that counts the agent's inputs inside the AP, and `deploy.sh`, which installs it and can roll it back. See its README. |
 | `ap_probe.py` | Reads the AP's probe once per epoch and prints the agent's inputs 1–5 for each station. It reads the probe, mac80211's station dump and the TWT agreements in one ssh command, so all three describe the same moment. |
 | `export_agent.py` | On the training machine: packs a trained agent (LSTM-PPO-HW or MLP-PPO-HW) into one `agent.json`. That file holds its layers, its observation scaling, the action tables, the episode timeline and reference steps. |
-| `agent_runner.py` | On the bench host: the agent as a **dry run**. Each epoch it builds the observation from the AP's probe, runs the agent and prints the schedule it would pick. It never changes anything on the AP. |
+| `agent_runner.py` | On the bench host: runs the agent. Each epoch it builds the observation from the AP's probe, runs the agent and prints the schedule it picks. By default it is a **dry run** that sends nothing to the AP. `--live` applies the agent's schedules, which needs Ahmed's OK. |
 | `frame_probe.py`, `live_probe.py` | The same inputs decoded from the sniffer's capture. The agent no longer reads them; they remain a way to check the AP's numbers against the air. |
 
 ## The agent on the bench (dry run)
@@ -60,6 +60,38 @@ In a dry run, the AP keeps its own schedule (cfg1 after a reboot), so inputs 6�
 - **Same schedule:** the action (9, 12) maps to the schedule that ran on air (`0/17000 102400 15104`).
 - **Stand-in AP:** a whole dry run against a stand-in AP decides every epoch and sends nothing to the AP but the probe switch.
 
-### Not done yet
+### Live (needs Ahmed's OK)
 
-Running the agent live, that is, applying its schedules, needs Ahmed's OK. It would apply the training warmup schedule (2, 0), then the agent's action at every epoch through the AP's `twt_ap_update`, and push cfg1 back at the end.
+```sh
+python3 ~/probe/agent_runner.py --agent ~/probe/agent.json --roster config/stations.conf --live
+```
+
+This runs the episode as training did:
+- the warmup schedule (2, 0), one 60 ms window for every station, for the 2 warmup epochs;
+- then the agent's schedule, applied every epoch for 20 epochs;
+- one more epoch, to see the effect of the last schedule;
+- then cfg1 back on the AP.
+
+cfg1 goes back on the AP at the end, and also after an error or Ctrl-C. Before anything changes, the runner asks for a typed `yes`.
+
+Details:
+- **Applying schedules:** every schedule goes through `scripts/apply_twt_config.sh` in the hardware repo, the same path as every other schedule change on the bench, so `live/commanded_cfg` (what `twt_health.sh --repair` enforces) names the schedule in force. The applied files are kept beside the log.
+- **What the agent is told:** inputs 6–8 and 11–12 come from the schedule the runner wrote, as ns-3's came from the schedule it was told.
+- **Checks:** every epoch, the runner checks the AP's agreements against that schedule and reports how many stations hold it. If the driver refuses a schedule twice, the run stops and cfg1 goes back.
+- **Nobody else changes the schedule meanwhile.** That means no dashboard buttons and no `demo.sh config`.
+
+### The training traffic on the bench
+
+The agent trained on 4 sensors and 1 stream (the last station):
+- each sensor sent 256 kbit/s for 20 ms of every 100 ms, in 200-byte packets, which averages 51 kbit/s;
+- the stream sent 1500-byte packets at up to `HW_STREAM_RATE_KBPS`.
+
+Every rate was redrawn each episode, within ±50%. `export_agent.py` prints the averages, and the iperf rates that match them.
+
+The stations' iperf sets only the rate (`iperf.bandwidth`). It always sends 1460-byte packets, so a sensor matched in bit rate sends fewer, larger packets than in training.
+
+To set a rate, the station's USB console must be on the bench host. Then, from the hardware repo:
+```sh
+./scripts/make_standalone.sh --no-flash sta1 firmware-backup/cli_standalone_v4.bin 192.168.1.1 30 <kbit/s>
+```
+This re-provisions the station without flashing it, resets it, and checks that it associates and sends. After the last station, push the schedule with `./scripts/demo.sh config 1`, as after any reset.

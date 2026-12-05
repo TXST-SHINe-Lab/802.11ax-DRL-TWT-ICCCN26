@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
-"""agent_runner.py - The trained TWT agent on the bench's own measurements, as a dry run.
+"""agent_runner.py - The trained TWT agent on the bench's own measurements.
 
 Runs on the bench host (cnc-rpi) with the Python standard library alone. Every epoch it reads
 the AP's driver probe (901-sta-probe), builds the agent's observation the way training built
-it, runs the agent, and prints the schedule the agent would pick. It never changes anything on
-the AP: the schedule there stays whatever it is.
+it, runs the agent, and prints the schedule the agent picks.
 
     python3 ~/probe/agent_runner.py --agent ~/probe/agent.json --roster config/stations.conf
+    python3 ~/probe/agent_runner.py --agent ~/probe/agent.json --roster config/stations.conf --live
+
+By default it is a dry run: nothing is sent to the AP, and the schedule there stays whatever it
+is. --live runs the episode as training did, and changes the AP's schedule, so it needs Ahmed's
+OK: the warmup schedule for the warmup epochs, then the agent's schedule every epoch, one more
+epoch to see the last one's effect, and cfg1 back at the end (also after an error or Ctrl-C).
+Every schedule goes through the hardware repo's scripts/apply_twt_config.sh, the same path as
+every other schedule change on the bench, so live/commanded_cfg (what twt_health.sh --repair
+enforces) always names the schedule in force.
 
 agent.json comes from export_agent.py on the machine that trained the agent (LSTM-PPO-HW or
 MLP-PPO-HW, whichever goes to the bench). Before acting,
@@ -23,7 +31,10 @@ Everything the agent sees is measured at the AP, as in training:
   9 QoS packets       data and null frames, as ns-3 counted them
   6-8, 11-12          the wake windows the AP has installed (its TWT agreements)
 Counts run from the start of the run, which stands for the moment ns-3 sent its first
-observation; the first decision comes after the same warmup epochs as in training.
+observation; the first decision comes after the same warmup epochs as in training. In a live
+run, inputs 6-8 and 11-12 come from the schedule the runner wrote, as ns-3's came from the
+schedule it was told (and the AP's agreements are checked against it every epoch); in a dry
+run, from the agreements the AP has.
 """
 
 from __future__ import annotations
@@ -36,6 +47,7 @@ import math
 import operator
 import os
 import re
+import subprocess
 import sys
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -376,6 +388,64 @@ def table(real: List[Dict], raw: List[float], slots, standin_bsr: List[bool]) ->
     return lines + [note]
 
 
+class Applier:
+    """Puts schedules on the AP through the hardware repo's own scripts/apply_twt_config.sh.
+
+    Each schedule is kept as a file in the run's directory: the apply script records the file
+    it applied as live/commanded_cfg, and twt_health.sh --repair reads it from there."""
+
+    def __init__(self, repo: str, run_dir: str):
+        self.repo = os.path.abspath(repo)
+        self.script = os.path.join(self.repo, "scripts", "apply_twt_config.sh")
+        self.dir = run_dir
+        os.makedirs(run_dir, exist_ok=True)
+        self.history: List[Dict] = []
+
+    def write(self, name: str, lines, header: str) -> str:
+        path = os.path.join(self.dir, f"{name}.conf")
+        with open(path, "w") as f:
+            f.write(f"# {header}\n# name  wake_us  interval_us  duration_us\n")
+            f.writelines(f"{n} {w} {i} {d}\n" for n, w, i, d in lines)
+        return path
+
+    def apply(self, path: str) -> Tuple[bool, str]:
+        out = ""
+        for attempt in (1, 2):
+            try:
+                r = subprocess.run([self.script, path], cwd=self.repo, capture_output=True, text=True,
+                                   timeout=180, stdin=subprocess.DEVNULL)
+                ok, out = r.returncode == 0, (r.stdout + r.stderr).strip()
+            except subprocess.TimeoutExpired:
+                ok, out = False, "apply_twt_config.sh timed out after 180 s"
+            except OSError as e:
+                ok, out = False, f"could not run {self.script}: {e}"
+            self.history.append({"file": path, "attempt": attempt, "ok": ok, "output": out[-2000:]})
+            if ok:
+                return True, out
+            time.sleep(3)
+        return False, out
+
+
+def adopted(agreements: Dict[str, Tuple[int, int, int]], lines, slots) -> Dict[str, bool]:
+    """Per station: does the AP's agreement hold the wake time, interval and duration commanded?"""
+    return {name: agreements.get(mac) == (w, i, d) for (name, mac), (_, w, i, d) in zip(slots, lines)}
+
+
+def confirm(a, slots, warmup: int, epochs: int, epoch_s: float, restore: str) -> None:
+    minutes = (warmup + epochs + 1) * epoch_s / 60
+    print(f"\nLIVE RUN on {a.host}: the AP's schedule changes for about {minutes:.0f} minutes.\n"
+          f"  {warmup} epochs on the training warmup schedule, then the agent's schedule every epoch for {epochs} "
+          f"epochs, one more epoch to see the last one, then {os.path.basename(restore)} back.\n"
+          f"  Stations: {', '.join(n for n, _ in slots)}. Only with Ahmed's OK, and nobody else changing the "
+          "schedule meanwhile (dashboard, demo.sh).", file=sys.stderr)
+    if a.yes:
+        return
+    if not sys.stdin.isatty():
+        raise SystemExit("--live asks for a typed yes: run it in a terminal, or add --yes.")
+    if input("Type yes to start: ").strip().lower() != "yes":
+        raise SystemExit("not started; nothing was changed.")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--agent", required=True, help="agent.json from export_agent.py")
@@ -387,6 +457,11 @@ def main(argv=None):
     p.add_argument("--enable", action="store_true", help="switch the AP's probe on first (clears its table)")
     p.add_argument("--log", default=None, help="JSON lines file for every decision (default: beside agent.json)")
     p.add_argument("--check-only", action="store_true", help="check the agent file against its reference steps and stop")
+    p.add_argument("--live", action="store_true", help="APPLY the agent's schedules (Ahmed's OK first); default: dry run")
+    p.add_argument("--yes", action="store_true", help="with --live: start without asking")
+    p.add_argument("--repo", default=".", help="the hardware repo, for scripts/apply_twt_config.sh (default: here)")
+    p.add_argument("--restore", default="config/live/cfg1.conf",
+                   help="the schedule put back at the end of a live run, relative to --repo")
     a = p.parse_args(argv)
 
     t_load = time.time()
@@ -396,6 +471,11 @@ def main(argv=None):
     src, tl = export["source"], export["timeline"]
     print(f"agent: {src.get('run_name')} ({agent.algo}, model {src['model_sha256'][:12]}), {agent.max_sta} station slots, "
           f"trained with {tl.get('trained_num_sta')} stations", file=sys.stderr)
+    t = export.get("traffic") or {}
+    if "sensor_mean_kbps" in t:
+        print(f"trained on traffic: {t['num_sensors']} sensors averaging {t['sensor_mean_kbps']:.0f} kbit/s in "
+              f"{t['sensor_packet_bytes']}-byte packets, {t['num_streams']} stream averaging "
+              f"{t['stream_mean_kbps']:.0f} kbit/s", file=sys.stderr)
     ok, total, d_in, d_logit = agent.self_check()
     took = (time.time() - t_load) / max(1, total)
     print(f"agent check: {ok}/{total} reference steps give the trained policy's action "
@@ -413,6 +493,7 @@ def main(argv=None):
     ap = lp.ApReader(a.host)
     ap.open()
     log = None
+    applier: Optional[Applier] = None
     try:
         build = (ap.run(app.BUILD) or "").strip() or "unknown"
         if a.enable and ap.run(f"echo 1 > {app.PARAM}") is None:
@@ -441,21 +522,45 @@ def main(argv=None):
         if tl.get("trained_num_sta") and tl["trained_num_sta"] != len(slots):
             print(f"NOTE: the agent trained with {tl['trained_num_sta']} stations; the bench has {len(slots)}.",
                   file=sys.stderr)
+        restore = os.path.join(os.path.abspath(a.repo), a.restore)
+        if a.live:
+            if not os.access(os.path.join(a.repo, "scripts", "apply_twt_config.sh"), os.X_OK):
+                raise SystemExit(f"no scripts/apply_twt_config.sh in {os.path.abspath(a.repo)}: run from the "
+                                 "hardware repo, or pass --repo.")
+            if not os.path.isfile(restore):
+                raise SystemExit(f"no {restore} to put back at the end; pass --restore.")
+            confirm(a, slots, warmup, epochs, epoch_s, restore)
         log_path = a.log or os.path.join(os.path.dirname(os.path.abspath(a.agent)),
                                          time.strftime("agent_run_%Y%m%d_%H%M%S.jsonl"))
         log = open(log_path, "a")
-        print(f"dry run on {a.host} (driver {build}): {warmup} warmup epochs, then {epochs} decisions, "
-              f"{epoch_s:.2f} s apart. Nothing is sent to the AP. Log: {log_path}", file=sys.stderr)
+        mode = "LIVE run" if a.live else "dry run"
+        print(f"{mode} on {a.host} (driver {build}): {warmup} warmup epochs, then {epochs} decisions, "
+              f"{epoch_s:.2f} s apart. " + ("" if a.live else "Nothing is sent to the AP. ") + f"Log: {log_path}",
+              file=sys.stderr)
+
+        commanded = None  # live: the schedule the runner last put on the AP
+        if a.live:
+            applier = Applier(a.repo, os.path.splitext(log_path)[0] + "_schedules")
+            commanded = schedule_lines(export, tl["warmup_action"], slots)
+            path = applier.write("warmup", commanded, f"training warmup schedule {tuple(tl['warmup_action'])}")
+            ok, out = applier.apply(path)
+            if not ok:
+                raise SystemExit(f"could not apply the warmup schedule:\n{out}")
+            print(f"applied the warmup schedule {tuple(tl['warmup_action'])}: "
+                  + " | ".join(f"{n} {w} {i} {d}" for n, w, i, d in commanded), file=sys.stderr)
 
         obs = BenchObservation(slots, agent.max_sta, tl["first_update_s"] * 1e6)
         t0, prev_clock = time.time(), base["glob"].get("clock_us", 0)
-        prev_duty: Optional[List[Optional[float]]] = None
+        prev_duty: Optional[List[float]] = None
         picks: Dict[Tuple[int, int], int] = {}
-        for k in range(1, warmup + epochs):
+        last = warmup + epochs if a.live else warmup + epochs - 1  # live: one more epoch, for the last one's effect
+        for k in range(1, last + 1):
             time.sleep(max(0.0, t0 + k * epoch_s - time.time()))
             text = ap.run(app.READ_ALL)
             probe, dump, agr = app.split_all(text or "")
             if "# sta_probe" not in probe:
+                if a.live:
+                    raise SystemExit(f"could not read the AP at {time.time() - t0:.0f} s; stopping the live run.")
                 print(f"NOTE: could not read the AP at {time.time() - t0:.0f} s; this epoch is skipped.", file=sys.stderr)
                 continue
             now = app.parse_dump(probe)
@@ -463,20 +568,39 @@ def main(argv=None):
                 raise SystemExit("the probe's table was cleared during the run (AP rebooted or re-enabled); start again.")
             snap = app.snapshot(base, now, stations)
             real = obs.realistic(snap)
-            duty = obs.duties(parse_agreements(agr), slots)
-            missing = [n for (n, _), d in zip(slots, duty) if d is None]
-            duty = [1.0 if d is None else d for d in duty]
+            agreements = parse_agreements(agr)
+            missing: List[str] = []
+            took_up: Dict[str, bool] = {}
+            if a.live:  # what was commanded is what ns-3 was told; check the AP holds it
+                duty = [d / i for _, _, i, d in commanded]
+                took_up = adopted(agreements, commanded, slots)
+            else:
+                found = obs.duties(agreements, slots)
+                missing = [n for (n, _), d in zip(slots, found) if d is None]
+                duty = [1.0 if d is None else d for d in found]
             clock = now["glob"].get("clock_us", 0)
             elapsed_ms = (clock - prev_clock) / 1000.0 if clock > prev_clock else epoch_s * 1000.0
             prev_clock = clock
             decision = k - warmup + 1
             if decision < 1:
                 heard = sum(1 for r in real if r["frames"] > 0)
-                print(f"warmup {k} of {warmup}: the AP heard {heard} of {len(slots)} stations", file=sys.stderr)
+                print(f"warmup {k} of {warmup}: the AP heard {heard} of {len(slots)} stations"
+                      + (f"; warmup schedule held by {sum(took_up.values())} of {len(slots)}" if a.live else ""),
+                      file=sys.stderr)
                 prev_duty = duty
                 continue
-            raw = obs.first(real, duty) if decision == 1 else obs.update(real, elapsed_ms, prev_duty or duty)
+            in_force = duty if a.live else (prev_duty or duty)
+            raw = obs.first(real, duty) if decision == 1 else obs.update(real, elapsed_ms, in_force)
             prev_duty = duty
+            held = f"the AP holds the commanded schedule for {sum(took_up.values())} of {len(slots)} stations"
+            if decision > epochs:  # live only: the last schedule's epoch is over; no decision
+                log.write(json.dumps({"final": True, "seconds": round(time.time() - t0, 1), "slots": [n for n, _ in slots],
+                                      "inputs": real, "raw": raw[:len(slots) * F], "elapsed_ms": elapsed_ms,
+                                      "adopted": took_up}) + "\n")
+                print(f"\n=== after the last decision, {time.time() - t0:.0f} s after start ===", file=sys.stderr)
+                print("\n".join(table(real, raw, slots, [r["bsr"] is None for r in real])), file=sys.stderr)
+                print(held, file=sys.stderr)
+                break
             neutral = [i * F for i, r in enumerate(real) if r["bsr"] is None]
             z, net = agent.scale(raw, len(slots), neutral)
             for j in neutral:  # show the queue size the network was given, not the 0 the AP had
@@ -490,6 +614,8 @@ def main(argv=None):
 
             print(f"\n=== decision {decision} of {epochs}, {time.time() - t0:.0f} s after start ===", file=sys.stderr)
             print("\n".join(table(real, raw, slots, [r["bsr"] is None for r in real])), file=sys.stderr)
+            if a.live:
+                print(held, file=sys.stderr)
             if missing:
                 print(f"NOTE: no TWT agreement on the AP for {', '.join(missing)}: counted as always awake.",
                       file=sys.stderr)
@@ -497,25 +623,48 @@ def main(argv=None):
             if far:
                 print(f"far outside training (scaled input beyond +-5): {'; '.join(far)}", file=sys.stderr)
             print(f"agent picks {describe(export, action, probs)}", file=sys.stderr)
-            print("  would set:  " + " | ".join(f"{n} {w} {i} {d}" for n, w, i, d in lines), file=sys.stderr)
+            applied, apply_out = False, ""
+            if a.live:
+                path = applier.write(f"decision_{decision:02d}", lines,
+                                     f"decision {decision}: action {tuple(action)}, agent {src.get('run_name')}")
+                applied, apply_out = applier.apply(path)
+                if applied:
+                    commanded = lines
+            print(("  applied:    " if applied else "  would set:  ")
+                  + " | ".join(f"{n} {w} {i} {d}" for n, w, i, d in lines), file=sys.stderr)
             print(f"  next best:  {runner_up(probs, action)}", file=sys.stderr)
             record = {"decision": decision, "seconds": round(time.time() - t0, 1), "wall_time": round(time.time(), 3),
                       "slots": [n for n, _ in slots], "inputs": real, "raw": raw[:len(slots) * F],
                       "net": net[:len(slots) * F], "logits": logits, "action": action,
                       "p_schedule": probs[0], "p_assignment": probs[1],
-                      "would_set": [list(x) for x in lines], "applied": False, "elapsed_ms": elapsed_ms,
-                      "agreements": {n: d for (n, _), d in zip(slots, duty)}, "driver_build": build,
+                      "would_set": [list(x) for x in lines], "applied": applied, "elapsed_ms": elapsed_ms,
+                      "duty_in_force": in_force if decision > 1 else duty, "adopted": took_up,
+                      "agreements": {n: agreements.get(m) for n, m in slots}, "driver_build": build,
                       "agent": {"run": src.get("run_name"), "model_sha256": src["model_sha256"]}}
+            if a.live:
+                record["apply_output"] = apply_out[-2000:]
             log.write(json.dumps(record) + "\n")
             log.flush()
-            print(json.dumps({"decision": decision, "action": action, "would_set": record["would_set"]}), flush=True)
+            print(json.dumps({"decision": decision, "action": action, "would_set": record["would_set"],
+                              "applied": applied}), flush=True)
+            if a.live and not applied:
+                raise SystemExit(f"could not apply decision {decision}'s schedule; stopping the live run:\n{apply_out}")
         if picks:
             ranked = ", ".join(f"({s}, {a_}) x{c}" for (s, a_), c in sorted(picks.items(), key=lambda t: -t[1]))
-            print(f"\nthe agent picked: {ranked}. Nothing was applied: the AP still runs its own schedule.",
-                  file=sys.stderr)
+            tail = ("" if a.live else " Nothing was applied: the AP still runs its own schedule.")
+            print(f"\nthe agent picked: {ranked}.{tail}", file=sys.stderr)
     except KeyboardInterrupt:
         print("\nstopped.", file=sys.stderr)
     finally:
+        if applier is not None and applier.history:
+            ok, out = applier.apply(restore)
+            if ok:
+                print(f"put {os.path.basename(restore)} back on the AP.", file=sys.stderr)
+            else:
+                print(f"WARNING: could not put {os.path.basename(restore)} back:\n{out}\n"
+                      "Run ./scripts/demo.sh config 1 now.", file=sys.stderr)
+            if log:
+                log.write(json.dumps({"restored": os.path.basename(restore), "ok": ok, "output": out[-2000:]}) + "\n")
         ap.close()
         if log:
             log.close()

@@ -80,6 +80,44 @@ def constants_h(path: str) -> Dict[str, float]:
     return out
 
 
+def app_config(path: str, name: str) -> Dict[str, str]:
+    """Fields of a StaApplicationConfig initializer in twt-simulation-config.h, by their comments.
+
+    Each line of the initializer is `value, // field_name: note`."""
+    out: Dict[str, str] = {}
+    try:
+        text = open(path).read()
+    except OSError:
+        return out
+    m = re.search(r"StaApplicationConfig\s+" + re.escape(name) + r"\s*=\s*\{(.*?)\};", text, re.S)
+    for line in (m.group(1).splitlines() if m else []):
+        f = re.match(r"\s*(.+?),\s*//\s*(\w+)", line)
+        if f:
+            out[f.group(2)] = f.group(1).strip()
+    return out
+
+
+def training_traffic(consts: Dict[str, float], num_sta: Optional[int]) -> Optional[Dict]:
+    """The bench mix ns-3 trained with (apply_hw_patch.py), and the iperf rates that match it on average."""
+    if "HW_STREAM_RATE_KBPS" not in consts or not num_sta:
+        return None
+    streams = int(consts.get("HW_NUM_STREAMS", 1))
+    jitter = float(consts.get("HW_RATE_JITTER", 0.5))
+    cap = float(consts["HW_STREAM_RATE_KBPS"])
+    out = {"num_sensors": num_sta - streams, "num_streams": streams, "stream_cap_kbps": cap, "rate_jitter": jitter,
+           "stream_mean_kbps": cap * (1.0 - jitter / 2.0)}
+    cfg = app_config(os.path.join(_REPO, "twt-simulation-config.h"), "IOT_SENSOR_CONFIG")
+    try:
+        ms = lambda v: float(re.search(r"MilliSeconds\(([0-9.]+)\)", v).group(1))  # noqa: E731
+        rate = float(cfg["traffic_rate_bps"]) / 1000.0
+        on, off = ms(cfg["on_time_mean"]), ms(cfg["off_time_mean"])
+        out.update(sensor_peak_kbps=rate, sensor_on_ms=on, sensor_period_ms=on + off,
+                   sensor_packet_bytes=int(cfg["packet_size_bytes"]), sensor_mean_kbps=rate * on / (on + off))
+    except (KeyError, AttributeError, ValueError):
+        pass
+    return out
+
+
 def find_obs_stats(given: Optional[str], run_dir: str) -> Optional[str]:
     """The run's obs_stats.json: as recorded (it may be relative to where training started)."""
     if not given:
@@ -312,6 +350,7 @@ def main(argv=None):
         "warmup_action": list(hwc.clip_action((0, 0), max_sp)),
         "trained_num_sta": int(consts["ACTIVE_NUM_STA"]) if "ACTIVE_NUM_STA" in consts else None,
     }
+    traffic = training_traffic(consts, timeline["trained_num_sta"])
 
     # The legal-action mask as logits: the LSTM policy carries it as a buffer, MaskablePPO takes
     # it from the env at every step (the same constant mask, hw_constraints).
@@ -343,6 +382,7 @@ def main(argv=None):
         "assignments": assign_out,
         "mapping": mappings(schedules, assignments, max_sta),
         "timeline": timeline,
+        "traffic": traffic,
         "checks": checks,
     }
     with open(a.out, "w") as f:
@@ -353,6 +393,18 @@ def main(argv=None):
     print(f"  model sha256 {export['source']['model_sha256'][:16]}..., obs stats: {stats_path or 'none'}")
     print(f"  episode: {timeline['warmup_steps']} warmup + {timeline['num_epochs']} epochs of "
           f"{timeline['epoch_s']:.2f} s, trained with {timeline['trained_num_sta']} stations")
+    if traffic and "sensor_mean_kbps" in traffic:
+        t = traffic
+        print(f"  traffic it trained on: {t['num_sensors']} sensors averaging {t['sensor_mean_kbps']:.0f} kbit/s "
+              f"({t['sensor_peak_kbps']:.0f} kbit/s for {t['sensor_on_ms']:.0f} ms of every {t['sensor_period_ms']:.0f}, "
+              f"{t['sensor_packet_bytes']}-byte packets) + {t['num_streams']} stream averaging "
+              f"{t['stream_mean_kbps']:.0f} kbit/s (at most {t['stream_cap_kbps']:.0f}); each rate redrawn per "
+              f"episode, +-{100 * t['rate_jitter']:.0f}%")
+        print(f"  the same averages on the bench: iperf.bandwidth {t['sensor_mean_kbps']:.0f} on the "
+              f"{t['num_sensors']} sensor stations, {t['stream_mean_kbps']:.0f} on the last "
+              f"{t['num_streams']} (the stream)")
+    elif traffic is None:
+        print("  no bench traffic mix in twt-constants.h (HW_STREAM_RATE_KBPS): not the patched ns-3 build?")
 
 
 if __name__ == "__main__":

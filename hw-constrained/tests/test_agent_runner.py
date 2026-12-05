@@ -232,9 +232,17 @@ if "@@STATIONS" in cmd:
         print(f"Station {mac} (on wlan0)\n\trx packets:\t{int(88 * T)}")
     print("@@AGREEMENTS")
     print("wlan0:")
-    for i, (name, mac) in enumerate(stas):
+    sched = {name: (166000 * i, 1000000, 65280) for i, (name, mac) in enumerate(stas)}   # cfg1
+    applied = os.path.join(state, "agreements.conf")      # what the stand-in apply script last put on
+    if os.path.exists(applied):
+        for line in open(applied):
+            p = line.split()
+            if len(p) == 4 and not line.startswith("#"):
+                sched[p[0]] = (int(p[1]), int(p[2]), int(p[3]))
+    for name, mac in stas:
+        w, i, d = sched[name]
         print(f"TWT Agreements for Requester: {mac}, Responder: 0c:bf:74:00:0b:a3")
-        print(f"\tFlow ID: 0, Wake Interval: 1000000 us, Wake Time: {166000 * i} us, Wake Duration: 65280 us, State 5")
+        print(f"\tFlow ID: 0, Wake Interval: {i} us, Wake Time: {w} us, Wake Duration: {d} us, State 5")
     sys.exit(0)
 sys.exit(1)
 '''
@@ -293,3 +301,109 @@ def test_an_unreachable_ap_is_called_unreachable(export, bench):
     with pytest.raises(SystemExit) as e:
         ar.main(["--agent", path, "--roster", roster, "--epoch", "0.25"])
     assert "cannot reach the AP" in str(e.value) and "cable and power" in str(e.value)
+
+
+FAKE_APPLY = r"""#!/bin/bash
+# Stand-in for the hardware repo's scripts/apply_twt_config.sh: the AP takes the schedule.
+state=__STATE__
+echo "$1" >> $state/applied.log
+case "$1" in *decision_*) [ -f $state/fail_apply ] && { echo "  sta1: REFUSED by the driver" >&2; exit 1; } ;; esac
+case "$1" in *decision_01*) [ -f $state/clear_on_first ] && date +%s.%N > $state/on ;; esac
+cp "$1" $state/agreements.conf
+echo "applied $(grep -cv '^#' "$1"), failed 0"
+"""
+
+
+@pytest.fixture
+def repo(bench, tmp_path):
+    state, roster = bench
+    r = tmp_path / "hw-repo"
+    (r / "scripts").mkdir(parents=True)
+    (r / "config" / "live").mkdir(parents=True)
+    script = r / "scripts" / "apply_twt_config.sh"
+    script.write_text(FAKE_APPLY.replace("__STATE__", str(state)))
+    script.chmod(0o755)
+    (r / "config" / "live" / "cfg1.conf").write_text(
+        "".join(f"{n} {166000 * i} 1000000 65280\n" for i, (n, _) in enumerate(STAS)))
+    return state, roster, str(r)
+
+
+def applied_files(state):
+    return [os.path.basename(l.strip()) for l in open(state / "applied.log")]
+
+
+def test_live_run_applies_warmup_then_the_agent_then_restores(export, repo, capsys, tmp_path):
+    data, path, _, _ = export
+    state, roster, r = repo
+    log = tmp_path / "live.jsonl"
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "2", "--live", "--yes",
+             "--repo", r, "--log", str(log)])
+    out, err = capsys.readouterr()
+    assert applied_files(state) == ["warmup.conf", "decision_01.conf", "decision_02.conf", "cfg1.conf"]
+    sched = os.path.join(os.path.splitext(str(log))[0] + "_schedules")
+    warm = [l.split() for l in open(os.path.join(sched, "warmup.conf")) if not l.startswith("#")]
+    assert warm == [[n, "0", "102400", "60160"] for n, _ in STAS[:5]]   # schedule 2: one 60 ms window
+    decisions = [json.loads(l) for l in out.splitlines() if l.startswith("{")]
+    assert [d["applied"] for d in decisions] == [True, True]
+    for d in decisions:
+        f = os.path.join(sched, f"decision_{d['decision']:02d}.conf")
+        assert [l.split() for l in open(f) if not l.startswith("#")] == [[str(x) for x in w] for w in d["would_set"]]
+    recs = [json.loads(l) for l in open(log)]
+    first, second = recs[0], recs[1]
+    assert abs(first["raw"][7] - 60160 / 102400) < 1e-12          # duty: the warmup schedule it wrote
+    d1 = second["duty_in_force"][0]
+    want = decisions[0]["would_set"][0]
+    assert abs(d1 - want[3] / want[2]) < 1e-12                     # epoch 2 ran decision 1's schedule
+    assert all(second["adopted"].values())                         # ... and the AP held it
+    assert any(r.get("final") for r in recs) and recs[-1] == {**recs[-1], "restored": "cfg1.conf", "ok": True}
+    assert "LIVE RUN" in err and "put cfg1.conf back" in err
+
+
+def test_live_run_puts_cfg1_back_after_an_error(export, repo):
+    _, path, _, _ = export
+    state, roster, r = repo
+    import time
+    (state / "on").write_text(str(time.time() - 1.0))   # the probe has been counting for a while
+    (state / "clear_on_first").touch()   # and its table clears just after decision 1 is applied
+    with pytest.raises(SystemExit) as e:
+        ar.main(["--agent", path, "--roster", roster, "--epoch", "0.25", "--epochs", "3", "--live",
+                 "--yes", "--repo", r])
+    assert "table was cleared" in str(e.value)
+    assert applied_files(state)[-1] == "cfg1.conf"
+
+
+def test_live_run_stops_when_the_driver_refuses_a_schedule(export, repo, capsys):
+    _, path, _, _ = export
+    state, roster, r = repo
+    (state / "fail_apply").touch()
+    with pytest.raises(SystemExit) as e:
+        ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "3", "--live",
+                 "--yes", "--repo", r])
+    assert "could not apply decision 1" in str(e.value)
+    files = applied_files(state)
+    assert files == ["warmup.conf", "decision_01.conf", "decision_01.conf", "cfg1.conf"]  # one retry, then cfg1
+
+
+def test_live_run_needs_a_typed_yes(export, repo):
+    _, path, _, _ = export
+    state, roster, r = repo
+    with pytest.raises(SystemExit) as e:
+        ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--live", "--repo", r])
+    assert "typed yes" in str(e.value)
+    assert not (state / "applied.log").exists()
+
+
+def test_dry_run_never_touches_the_schedule(export, repo):
+    _, path, _, _ = export
+    state, roster, r = repo
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "2", "--repo", r])
+    assert not (state / "applied.log").exists()
+
+
+def test_the_export_records_the_traffic_the_agent_trained_on():
+    import export_agent as ea
+    t = ea.training_traffic({"HW_STREAM_RATE_KBPS": 1000.0, "HW_RATE_JITTER": 0.5, "HW_NUM_STREAMS": 1}, 5)
+    # IOT_SENSOR_CONFIG: 256 kbit/s for 20 ms of every 100 ms, in 200-byte packets
+    assert (t["num_sensors"], t["num_streams"], t["sensor_packet_bytes"]) == (4, 1, 200)
+    assert abs(t["sensor_mean_kbps"] - 51.2) < 1e-9 and abs(t["stream_mean_kbps"] - 750.0) < 1e-9
+    assert ea.training_traffic({}, 5) is None   # an unpatched build has no bench mix

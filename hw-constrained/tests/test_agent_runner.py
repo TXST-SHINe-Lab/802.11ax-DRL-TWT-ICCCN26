@@ -339,7 +339,9 @@ def test_live_run_applies_warmup_then_the_agent_then_restores(export, repo, caps
     ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "2", "--live", "--yes",
              "--repo", r, "--log", str(log)])
     out, err = capsys.readouterr()
-    assert applied_files(state) == ["warmup.conf", "decision_01.conf", "decision_02.conf", "cfg1.conf"]
+    assert applied_files(state) == ["warmup.conf", "decision_01.conf", "decision_02.conf", "restore_cfg1.conf"]
+    restored = [l.split() for l in open(state / "agreements.conf") if not l.startswith("#")]
+    assert restored == [[n, str(166000 * i), "1000000", "65280"] for i, (n, _) in enumerate(STAS[:5])]  # not sta6
     sched = os.path.join(os.path.splitext(str(log))[0] + "_schedules")
     warm = [l.split() for l in open(os.path.join(sched, "warmup.conf")) if not l.startswith("#")]
     assert warm == [[n, "0", "102400", "60160"] for n, _ in STAS[:5]]   # schedule 2: one 60 ms window
@@ -356,6 +358,7 @@ def test_live_run_applies_warmup_then_the_agent_then_restores(export, repo, caps
     assert abs(d1 - want[3] / want[2]) < 1e-12                     # epoch 2 ran decision 1's schedule
     assert all(second["adopted"].values())                         # ... and the AP held it
     assert any(r.get("final") for r in recs) and recs[-1] == {**recs[-1], "restored": "cfg1.conf", "ok": True}
+    assert all(k in first["inputs"][0] for k in ("data", "null", "unique", "never_heard"))  # for the score
     assert "LIVE RUN" in err and "put cfg1.conf back" in err
 
 
@@ -369,7 +372,7 @@ def test_live_run_puts_cfg1_back_after_an_error(export, repo):
         ar.main(["--agent", path, "--roster", roster, "--epoch", "0.25", "--epochs", "3", "--live",
                  "--yes", "--repo", r])
     assert "table was cleared" in str(e.value)
-    assert applied_files(state)[-1] == "cfg1.conf"
+    assert applied_files(state)[-1] == "restore_cfg1.conf"
 
 
 def test_live_run_stops_when_the_driver_refuses_a_schedule(export, repo, capsys):
@@ -381,7 +384,7 @@ def test_live_run_stops_when_the_driver_refuses_a_schedule(export, repo, capsys)
                  "--yes", "--repo", r])
     assert "could not apply decision 1" in str(e.value)
     files = applied_files(state)
-    assert files == ["warmup.conf", "decision_01.conf", "decision_01.conf", "cfg1.conf"]  # one retry, then cfg1
+    assert files == ["warmup.conf", "decision_01.conf", "decision_01.conf", "restore_cfg1.conf"]  # one retry, then cfg1
 
 
 def test_live_run_needs_a_typed_yes(export, repo):
@@ -424,4 +427,4 @@ def test_a_killed_live_run_still_puts_cfg1_back(export, repo, tmp_path):
     time.sleep(1.5)
     proc.send_signal(signal.SIGHUP)
     proc.wait(timeout=60)
-    assert applied_files(state)[0] == "warmup.conf" and applied_files(state)[-1] == "cfg1.conf"
+    assert applied_files(state)[0] == "warmup.conf" and applied_files(state)[-1] == "restore_cfg1.conf"

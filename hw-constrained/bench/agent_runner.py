@@ -281,10 +281,14 @@ class BenchObservation:
             s = snap["stations"].get(name, {"heard": False})
             if not s.get("heard"):
                 out.append({"bsr": None, "airtime": 0.0, "errors": 0.0, "frames": 0.0, "last": 0.0, "qos": 0.0,
-                            "retries": 0, "probe_err": 0})
+                            "retries": 0, "probe_err": 0, "data": 0, "null": 0, "unique": 0, "never_heard": 0,
+                            "ppdus": 0})
                 continue
             bsr = s["bsr_queue_ac_be"]
             out.append({
+                # for scoring, not for the agent: what was delivered, and what never arrived
+                "data": s["data_frames"], "null": s["null_frames"], "unique": s["unique_msdus"],
+                "never_heard": s["seq_never_heard"], "ppdus": s["ppdus"],
                 "bsr": None if bsr is None else float(min(int(bsr) // 256, 255)),  # ns-3: 256-byte units, 0-255
                 "airtime": float(s["airtime_used_us"]),
                 "errors": float(s["fcs_error_count"] + s["retries"]),  # stand-in: retries the AP saw
@@ -670,7 +674,17 @@ def main(argv=None):
             pass
     finally:
         if applier is not None and applier.history:
-            ok, out = applier.apply(restore)
+            # Put back only the stations this run changed. cfg1 also lists stations that are not
+            # associated (sta6), which the driver refuses; the apply script then reports failure
+            # and leaves live/commanded_cfg naming the agent's last schedule.
+            mine = {n for n, _ in slots}
+            keep = [l.split()[:4] for l in open(restore) if l.split() and not l.startswith("#")
+                    and l.split()[0] in mine and len(l.split()) >= 4]
+            target = restore
+            if keep:
+                target = applier.write("restore_" + os.path.splitext(os.path.basename(restore))[0], keep,
+                                       f"{os.path.basename(restore)}, for the stations in this run")
+            ok, out = applier.apply(target)
             if ok:
                 print(f"put {os.path.basename(restore)} back on the AP.", file=sys.stderr)
             else:

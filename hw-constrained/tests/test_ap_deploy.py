@@ -39,8 +39,11 @@ fi
 fns='uname(){ echo __KVER__; }; sync(){ :; }
 reboot(){ echo $(( $(date +%s%N) + 1000000000 )) > __ROOT__/down_until
           rm -f __ROOT__/sys/module/morse/parameters/build_id; echo x >> __ROOT__/reboots; }
-df(){ printf "Filesystem 1K-blocks Used Available Use%% Mounted on\noverlayfs:/overlay 100000 1000 %s 1%% /\n" \
-          "$(cat __ROOT__/avail 2>/dev/null || echo 90000)"; }'
+df(){ local a; for a in "$@"; do case "$a" in -*) ;; *) echo "df: $a: can'"'"'t find mount point" >&2; return 1 ;; esac; done
+      a=$(cat __ROOT__/avail 2>/dev/null || echo 90000)
+      printf "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 40960 40960 0 100%% /rom\n"
+      printf "tmpfs 1974128 1200 1972928 0%% /tmp\n/dev/loop0 60000 1000 %s 2%% /overlay\n" "$a"
+      printf "overlayfs:/overlay 60000 1000 %s 2%% /\n" "$a"; }'
 cmd=$(printf '%s' "${@: -1}" | sed -E 's#(^|[ ;|&(><])/(lib|root|tmp|sys)/#\1__ROOT__/\2/#g')
 exec bash -c "$fns
 $cmd"

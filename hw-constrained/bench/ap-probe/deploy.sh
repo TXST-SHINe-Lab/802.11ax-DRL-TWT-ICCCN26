@@ -125,7 +125,10 @@ cmd_install() {
     say "4. room on the AP, and its own driver saved there too"
     local need avail
     need=$(( 2 * $(stat -c %s "$ko") / 1024 + 1024 ))
-    avail=$(ssh_ap "df -k $MOD | tail -1" | awk '{print $(NF-2)}' || true)
+    # The free space of the AP's writable layer. BusyBox df refuses a file path ("can't find
+    # mount point") on the overlay root, so read the mount table and pick /overlay, or / if the
+    # image has no overlay. -P keeps each filesystem on one line.
+    avail=$(ssh_ap 'df -kP' | awk '$NF=="/overlay"{o=$4} $NF=="/"{r=$4} END{print (o!="" ? o : r)}' || true)
     [[ "$avail" =~ ^[0-9]+$ ]] || die "cannot read the free space on the AP"
     (( avail > need )) || die "the AP has $avail KB free, and this needs about $need KB"
     ssh_ap "[ -s $AP_KEEP ] || cp $MOD $AP_KEEP; sync" || die "could not save the AP's driver on the AP"

@@ -119,3 +119,17 @@ def test_it_wants_a_number_of_rounds(block, arg):
     _, _, state, env = block
     r = subprocess.run(["bash", SCRIPT] + arg, env=env, capture_output=True, text=True, timeout=30)
     assert r.returncode == 2 and "usage" in r.stderr and calls(state) == []
+
+
+def test_it_runs_the_runner_next_to_it(block, tmp_path):
+    """Copied anywhere (~/probe, or agent/bench in the hardware repo), it uses the runner beside it."""
+    probe, repo, state, env = block
+    here = tmp_path / "elsewhere"
+    here.mkdir()
+    (here / "run_block.sh").write_text(open(SCRIPT).read())
+    (here / "agent_runner.py").write_text(FAKE_RUNNER)
+    env = {k: v for k, v in env.items() if k != "RUNNER"}
+    r = subprocess.run(["bash", str(here / "run_block.sh"), "1"], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert len(calls(state)) == 3
+    assert f"Score: {sys.executable} {here}/score_runs.py" in r.stdout

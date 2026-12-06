@@ -3,6 +3,9 @@
 #
 #   ~/probe/run_block.sh 4        4 rounds, about 2 hours; logs in ~/probe/runs/block_<date>_<time>/
 #
+# It runs the agent_runner.py next to it, so it works from ~/probe or from a checkout. The
+# agent (agent.json) and the logs stay in ~/probe; the hardware repo is ~/HaLow-TWT-hardware-implementation.
+#
 # Each round runs one episode of each, so all three meet the same bench conditions, and the
 # order turns by one every round (agent fixed cfg1, then fixed cfg1 agent, then cfg1 agent fixed):
 #   agent   the agent, live (agent_runner.py --live)
@@ -20,10 +23,12 @@
 set -u
 rounds=${1:-}
 case "$rounds" in ''|*[!0-9]*|0) echo "usage: $0 ROUNDS   (each round is three episodes, about 30 minutes)" >&2; exit 2 ;; esac
+HERE=$(cd "$(dirname "$0")" && pwd)
 PROBE=${PROBE:-$HOME/probe}
 REPO=${REPO:-$HOME/HaLow-TWT-hardware-implementation}
 RUNS=${RUNS:-$PROBE/runs}
-RUNNER=${RUNNER:-$PROBE/agent_runner.py}
+RUNNER=${RUNNER:-$HERE/agent_runner.py}
+SCORE=$(dirname "$RUNNER")/score_runs.py
 PYTHON=${PYTHON:-python3}
 PAUSE=${PAUSE:-60}
 
@@ -56,7 +61,7 @@ stop() {
     kill -TERM "$child"        # the runner ends like Ctrl-C: cfg1 goes back on
     wait "$child"
   fi
-  echo "=== stopped. Score: $PYTHON $PROBE/score_runs.py $out/*.jsonl"
+  echo "=== stopped. Score: $PYTHON $SCORE $out/*.jsonl"
   exit 130
 }
 trap stop TERM INT HUP
@@ -95,4 +100,4 @@ for i in $(seq 1 "$rounds"); do
     fi
   done
 done
-echo "=== done, $(date). Score: $PYTHON $PROBE/score_runs.py $out/*.jsonl"
+echo "=== done, $(date). Score: $PYTHON $SCORE $out/*.jsonl"

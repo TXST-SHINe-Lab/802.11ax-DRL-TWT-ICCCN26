@@ -199,3 +199,27 @@ case "${@: -1}" in *build_id*) echo 9b8ffb8ca4e4 ;; *) exit 1 ;; esac
     with pytest.raises(SystemExit) as e:
         ap_probe.main(["--sta", f"sta4={S1}", "--epochs", "1"])
     assert "9b8ffb8ca4e4" in str(e.value) and "901-sta-probe.patch" in str(e.value)
+
+
+def _probe_text(on, frames, clock):
+    return (f"# driver build f4c2883315aa\n# sta_probe {on} frames {frames} ndp 0 beacons 0 pv1 0 no_addr 0 "
+            f"table_full 0 clock_us {clock}\n@@STATIONS\n@@AGREEMENTS\n")
+
+
+def test_a_start_read_waits_for_the_probes_first_frame(monkeypatch):
+    """Just after the switch the probe's clock is 0 until a frame arrives; a run can't start there."""
+    monkeypatch.setattr(ap_probe, "SETTLE_WAIT_S", 0.0)
+    reads = iter([_probe_text(1, 0, 0), _probe_text(1, 0, 0), _probe_text(1, 3, 17339000000)])
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        return next(reads)
+    text = ap_probe.read_settled(run)
+    assert "clock_us 17339000000" in text and len(calls) == 3 and all(c == ap_probe.READ_ALL for c in calls)
+    assert ap_probe.read_settled(lambda cmd: None) is None                         # unreachable: say so
+    assert "sta_probe 0" in ap_probe.read_settled(lambda cmd: _probe_text(0, 0, 0))  # off: the caller says so
+    monkeypatch.setattr(ap_probe, "SETTLE_TRIES", 4)
+    n = []
+    quiet = ap_probe.read_settled(lambda cmd: n.append(1) or _probe_text(1, 0, 0))
+    assert "clock_us 0" in quiet and len(n) == 4                                  # gives up; caller refuses

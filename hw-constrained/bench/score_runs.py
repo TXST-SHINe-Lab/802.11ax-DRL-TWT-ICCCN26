@@ -22,6 +22,14 @@ the last decision, in a dry run the last decision.
 
 Episodes are grouped by what ran: the agent (live), a fixed schedule (agent_runner.py
 --fixed), or the AP's own schedule (a dry run; "cfg1" when that is what the AP held).
+
+Two kinds of episode are kept out of the group means:
+  partial     it stopped before its last decision (or a live one before its final epoch)
+and one kind gets a group of its own:
+  bad clock   the agent's "last heard" input was on the chip's clock, not the episode's
+              (runner c64625a and older, when a run started before the probe's first frame).
+              What the AP measured is unaffected; what the agent decided may not be:
+              agent_runner.py --replay says whether its picks would have changed.
 """
 
 from __future__ import annotations
@@ -31,11 +39,18 @@ import json
 import math
 import os
 import sys
-from typing import Dict, List, Optional
+from collections import Counter
+from typing import Dict, List, Optional, Tuple
 
 F = 13
+LAST = 4  # "last heard" among a station's 13 inputs, microseconds on the episode's clock
 ICCCN_MODEL = {"idle_ma": 50.0, "cca_busy_ma": 50.0, "rx_ma": 66.0, "tx_ma": 232.0, "sleep_ma": 0.12, "voltage_v": 3.0}
 CFG1 = (1000000, 65280)  # every station's wake interval and duration in cfg1 (config/live/cfg1.conf)
+# Training's timeline, for logs whose header doesn't carry it: ns-3's first observation at
+# 90 x 102.4 ms, 2 warmup epochs, 20 decisions 244 beacon intervals apart.
+TRAINING = {"first_update_s": 9.216, "warmup_steps": 2, "epoch_s": 24.9856, "num_epochs": 20}
+# A live run's start (the warmup schedule going on) takes seconds; the clock fault was hours.
+CLOCK_FAULT_S = 600.0
 
 
 def read_log(path: str) -> Dict:
@@ -70,6 +85,35 @@ def label_of(log: Dict) -> str:
     return "AP's schedule"
 
 
+def timing(log: Dict, timeline: Optional[Dict] = None) -> Tuple[float, int, float, int]:
+    """(first observation s, warmup epochs, epoch s, decisions) of the episode: its header, else
+    agent.json's timeline, else training's."""
+    t = {**TRAINING, **(timeline or {})}
+    h = log["header"] or {}
+    return (float(h.get("first_update_s", t["first_update_s"])), int(h.get("warmup", t["warmup_steps"])),
+            float(h.get("epoch_s", t["epoch_s"])), int(h.get("epochs", t["num_epochs"])))
+
+
+def clock_offset_us(log: Dict, first_s: float, warmup: int, epoch_s: float) -> float:
+    """How far the logged "last heard" inputs sit on the chip's clock instead of the episode's, in
+    microseconds; 0 when they don't. A run's read for decision d was due at first_s + (d + warmup
+    - 1) epochs on the episode's clock, and the station heard most recently was heard just before
+    it. The median over decisions of how far the newest "last heard" lies past that is a few
+    seconds in a sound log (the warmup schedule going on), the chip's uptime in a faulty one."""
+    if (log["header"] or {}).get("base_clock_us"):
+        return 0.0  # runners that write it start the clock at a frame, so it can't happen
+    gaps = []
+    for r in log["decisions"]:
+        raw, n = r.get("raw") or [], len(r.get("slots") or [])
+        lasts = [raw[i * F + LAST] for i in range(n) if i * F + LAST < len(raw) and raw[i * F + LAST] > 0]
+        if lasts and "decision" in r:
+            gaps.append(max(lasts) - (first_s + (r["decision"] + warmup - 1) * epoch_s) * 1e6)
+    if not gaps:
+        return 0.0
+    mid = sorted(gaps)[len(gaps) // 2]
+    return mid if mid > CLOCK_FAULT_S * 1e6 else 0.0
+
+
 def model_for(log: Dict, agent_json: Optional[str]) -> Dict[str, float]:
     m = (log["header"] or {}).get("energy_model")
     if not m and agent_json:
@@ -80,10 +124,21 @@ def model_for(log: Dict, agent_json: Optional[str]) -> Dict[str, float]:
     return m or ICCCN_MODEL
 
 
-def score(log: Dict, model: Dict[str, float]) -> Optional[Dict]:
+def score(log: Dict, model: Dict[str, float], timeline: Optional[Dict] = None) -> Optional[Dict]:
     """Totals over the episode window, per station and summed."""
     if not log["decisions"]:
         return None
+    first_s, warmup, epoch_s, planned = timing(log, timeline)
+    label = label_of(log)
+    offset_s = clock_offset_us(log, first_s, warmup, epoch_s) / 1e6
+    live = label != "cfg1" and label != "AP's schedule"
+    last_decision = max(r.get("decision", 0) for r in log["decisions"])
+    partial = last_decision < planned or (live and log["final"] is None)
+    applied = Counter(tuple(r["action"]) for r in log["decisions"] if r.get("applied"))
+    pick = "-"
+    if live and applied:
+        (s_, a_), count = applied.most_common(1)[0]
+        pick = f"{s_},{a_} x{count}"
     first = log["decisions"][0]
     later = log["decisions"][1:] + ([log["final"]] if log["final"] else [])
     if not later:
@@ -116,8 +171,11 @@ def score(log: Dict, model: Dict[str, float]) -> Optional[Dict]:
                          if window_s else 0.0})
     delivered = sum(s["delivered"] for s in stations)
     energy = sum(s["energy_mj"] for s in stations)
-    return {"episode": os.path.basename(log["path"]), "label": label_of(log), "epochs": len(later),
-            "window_s": window_s, "delivered": delivered, "energy_mj": energy,
+    return {"episode": os.path.basename(log["path"]), "label": label, "epochs": len(later),
+            "group": label + (", bad clock" if label == "agent" and offset_s else ""),
+            "clock_offset_s": offset_s, "partial": partial, "planned": planned, "last_decision": last_decision,
+            "pick": pick, "has_final": log["final"] is not None, "window_s": window_s, "delivered": delivered,
+            "energy_mj": energy,
             "mj_per_packet": energy / delivered if delivered else math.nan,
             "packets_s": delivered / window_s if window_s else math.nan,
             "duty": sum(s["duty"] for s in stations) / len(stations),
@@ -142,10 +200,16 @@ def main(argv=None):
     p.add_argument("--json", default=None, help="write every score here")
     a = p.parse_args(argv)
 
+    timeline = None
+    if a.agent:
+        try:
+            timeline = json.load(open(a.agent)).get("timeline")
+        except (OSError, ValueError):
+            timeline = None
     scores = []
     for path in a.logs:
         log = read_log(path)
-        s = score(log, model_for(log, a.agent))
+        s = score(log, model_for(log, a.agent), timeline)
         if s is None:
             print(f"{os.path.basename(path)}: fewer than two decisions, not scored", file=sys.stderr)
             continue
@@ -153,14 +217,14 @@ def main(argv=None):
     if not scores:
         raise SystemExit("nothing to score")
 
-    hdr = (f"{'episode':<24}{'ran':<14}{'epochs':>7}{'window s':>10}{'delivered':>10}{'pkt/s':>8}"
-           f"{'energy mJ':>11}{'mJ/pkt':>8}{'duty':>7}{'retries':>8}{'lost':>6}")
+    hdr = (f"{'episode':<24}{'ran':<18}{'epochs':>7}{'delivered':>10}{'pkt/s':>8}{'energy mJ':>11}{'mJ/pkt':>8}"
+           f"{'duty':>7}{'retries':>8}{'lost':>6}  {'mostly':<10}")
     print(hdr)
     print("-" * len(hdr))
     for s in scores:
-        print(f"{s['episode']:<24}{s['label']:<14}{s['epochs']:>7}{s['window_s']:>10.1f}{s['delivered']:>10}"
+        print(f"{s['episode']:<24}{s['group']:<18}{s['epochs']:>7}{s['delivered']:>10}"
               f"{s['packets_s']:>8.2f}{s['energy_mj']:>11.1f}{s['mj_per_packet']:>8.3f}{100 * s['duty']:>6.1f}%"
-              f"{s['retries']:>8}{s['never_heard']:>6}")
+              f"{s['retries']:>8}{s['never_heard']:>6}  {s['pick']:<10}" + ("  PARTIAL" if s["partial"] else ""))
         if a.by_station:
             for st in s["stations"]:
                 print(f"    {st['station']:<8} delivered {st['delivered']:>6} ({st['kbit_s']:.1f} kbit/s)  energy "
@@ -169,17 +233,29 @@ def main(argv=None):
         for n in s["notes"]:
             print(f"    note: {n}")
 
-    print("\nby what ran (mean +- sd over episodes):")
-    for label in sorted({s["label"] for s in scores}):
-        group = [s for s in scores if s["label"] == label]
+    print("\nby what ran (mean +- sd over complete episodes):")
+    whole = [s for s in scores if not s["partial"]]
+    for label in sorted({s["group"] for s in whole}):
+        group = [s for s in whole if s["group"] == label]
         mpp = mean_sd([s["mj_per_packet"] for s in group])
         pps = mean_sd([s["packets_s"] for s in group])
         eps = mean_sd([s["energy_mj"] / s["window_s"] for s in group])
         duty = mean_sd([s["duty"] for s in group])
-        print(f"  {label:<14} {len(group)} episode(s): {mpp[0]:.3f} +- {mpp[1]:.3f} mJ/packet, "
+        lost = mean_sd([s["never_heard"] / s["window_s"] for s in group])
+        print(f"  {label:<18} {len(group)} episode(s): {mpp[0]:.3f} +- {mpp[1]:.3f} mJ/packet, "
               f"{pps[0]:.2f} +- {pps[1]:.2f} packets/s, {eps[0]:.1f} +- {eps[1]:.1f} mJ/s, "
-              f"awake {100 * duty[0]:.1f}%")
-    print("\nenergy is an estimate from ns-3's radio current model on the AP's measurements (see --help).")
+              f"awake {100 * duty[0]:.1f}%, lost {lost[0]:.2f}/s")
+    for s in scores:
+        if s["partial"]:
+            print(f"  left out: {s['episode']}, partial (its last decision is {s['last_decision']} of {s['planned']}"
+                  + (", and no final epoch" if s["label"] not in ("cfg1", "AP's schedule") and not s["has_final"]
+                     else "") + ")")
+    if any(s["group"].endswith("bad clock") for s in scores):
+        print("\nbad clock: the agent's 'last heard' input was on the chip's clock, not the episode's (runs started "
+              "before the probe's first frame).\n  The measurements are unaffected. Whether the agent's picks were: "
+              "agent_runner.py --agent agent.json --replay LOGS")
+    print("\nlost: sequence numbers a station used that never reached the AP. mostly: the schedule applied most often.")
+    print("energy is an estimate from ns-3's radio current model on the AP's measurements (see --help).")
     if a.json:
         with open(a.json, "w") as f:
             json.dump(scores, f, indent=1, default=list)

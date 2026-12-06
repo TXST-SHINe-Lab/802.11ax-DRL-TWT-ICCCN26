@@ -20,6 +20,10 @@ enforces) always names the schedule in force.
 same live episode with that schedule every epoch instead of the agent's: a baseline, scored
 the same way (score_runs.py). The agent still runs alongside and its picks are logged.
 
+--replay LOG... needs no AP: it runs the agent again over logged episodes, as logged and with a
+'last heard' clock fault corrected (runs started before the probe's first frame, runner c64625a
+and older), and says whether the agent's picks would have changed.
+
 agent.json comes from export_agent.py on the machine that trained the agent (LSTM-PPO-HW or
 MLP-PPO-HW, whichever goes to the bench). Before acting,
 this replays the reference steps stored in it and stops if its own arithmetic does not give
@@ -456,6 +460,84 @@ def confirm(a, slots, warmup: int, epochs: int, epoch_s: float, restore: str, fi
         raise SystemExit("not started; nothing was changed.")
 
 
+def replay_picks(agent: Agent, decisions: List[Dict], shift_us: float, first_s: float) -> Tuple[List[Tuple], float]:
+    """The agent's picks over logged decision records, from a fresh start, with every heard
+    station's "last heard" moved back by shift_us (0: the inputs exactly as logged). Also the
+    largest difference from the logged logits, when the inputs are the logged ones."""
+    agent.reset()
+    picks, d_logit = [], 0.0
+    for r in decisions:
+        n = len(r["slots"])
+        raw = list(r["raw"])
+        for i in range(n if shift_us else 0):
+            j = i * F + 4  # last heard
+            if raw[j] > 0:
+                v = raw[j] - shift_us
+                raw[j] = v if v >= first_s * 1e6 else 0.0  # heard only before the run: as if unheard
+        neutral = [i * F for i, x in enumerate(r["inputs"]) if x.get("bsr") is None]
+        _, net = agent.scale(raw, n, neutral)
+        logits, action = agent.step(net)
+        if not shift_us and r.get("logits"):
+            d_logit = max([d_logit] + [abs(u - v) for u, v, m in zip(logits, r["logits"], agent.masked) if not m])
+        picks.append(tuple(action))
+    return picks, d_logit
+
+
+def replay(agent: Agent, export: Dict, paths: Sequence[str]) -> List[Dict]:
+    """Run the agent again over logged episodes, without the AP.
+
+    First on the inputs exactly as logged: that must give the logged picks, or this agent file is
+    not the agent that ran. Then, where a log's "last heard" sits on the chip's clock instead of
+    the episode's (runs started before the probe's first frame, runner c64625a and older), once
+    more with it moved back by the amount score_runs.clock_offset_us finds (good to a few
+    seconds). The same picks mean the clock fault did not change what the agent did. After a
+    first different pick the bench would have seen other inputs, so later picks are indicative."""
+    import score_runs as sr
+    tl = export["timeline"]
+    mine = export["source"]["model_sha256"]
+    results: List[Dict] = []
+    for path in paths:
+        name = os.path.basename(path)
+        log = sr.read_log(path)
+        decisions = [r for r in log["decisions"] if r.get("raw") is not None and r.get("inputs") is not None]
+        if not decisions:
+            print(f"{name}: no decisions to replay", file=sys.stderr)
+            continue
+        first_s, warmup, epoch_s, _ = sr.timing(log, tl)
+        shift = sr.clock_offset_us(log, first_s, warmup, epoch_s)
+        logged = [tuple(r.get("agent_action") or r["action"]) for r in decisions]
+        ran = (decisions[0].get("agent") or (log["header"] or {}).get("agent") or {}).get("model_sha256")
+        as_logged, d_logit = replay_picks(agent, decisions, 0.0, first_s)
+        same_logged = sum(x == y for x, y in zip(as_logged, logged))
+        res = {"episode": name, "label": sr.label_of(log), "decisions": len(decisions), "reproduced": same_logged,
+               "logit_diff": d_logit, "clock_offset_s": shift / 1e6, "logged": logged, "corrected": None,
+               "same": None, "first_change": None}
+        print(f"\n{name} ({res['label']}, {len(decisions)} decisions)")
+        if ran and ran != mine:
+            print(f"  NOTE: it ran model {ran[:12]}; this agent file is model {mine[:12]}.")
+        print(f"  as logged:  {same_logged}/{len(decisions)} picks reproduced (logits within {d_logit:.0e})")
+        if same_logged != len(decisions):
+            print("  WARNING: the log is not reproduced, so the check below says nothing about this episode.")
+        if not shift:
+            print("  last heard: on the episode's clock; nothing to correct")
+        else:
+            fixed_picks, _ = replay_picks(agent, decisions, shift, first_s)
+            same = sum(x == y for x, y in zip(fixed_picks, logged))
+            change = next(((r["decision"], x, y) for r, x, y in zip(decisions, fixed_picks, logged) if x != y), None)
+            res.update(corrected=fixed_picks, same=same, first_change=change)
+            print(f"  last heard: on the chip's clock, {shift / 1e6:,.0f} s ahead of the episode's")
+            print(f"  on the episode's clock the agent picks the same in {same} of {len(decisions)} decisions"
+                  + ("" if change is None else
+                     f"; the first change is decision {change[0]}: {change[1]} instead of {change[2]} (later "
+                     "picks would have met other inputs on the bench, so they are only indicative)"))
+        results.append(res)
+    hit = [r for r in results if r["corrected"] is not None and r["label"] == "agent"]
+    if hit:
+        kept = sum(1 for r in hit if r["same"] == r["decisions"] and r["reproduced"] == r["decisions"])
+        print(f"\nagent episodes with the clock fault: {len(hit)}; every pick unchanged when it is corrected: {kept}.")
+    return results
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--agent", required=True, help="agent.json from export_agent.py")
@@ -475,6 +557,9 @@ def main(argv=None):
     p.add_argument("--repo", default=".", help="the hardware repo, for scripts/apply_twt_config.sh (default: here)")
     p.add_argument("--restore", default="config/live/cfg1.conf",
                    help="the schedule put back at the end of a live run, relative to --repo")
+    p.add_argument("--replay", nargs="+", metavar="LOG", default=None,
+                   help="no AP: run the agent again over these logs, as logged and with any 'last heard' clock "
+                        "fault corrected, and say whether its picks change")
     a = p.parse_args(argv)
 
     t_load = time.time()
@@ -497,6 +582,9 @@ def main(argv=None):
     if ok != total:
         raise SystemExit("STOP: this runner does not reproduce the trained policy; nothing was read from the AP.")
     if a.check_only:
+        return
+    if a.replay:
+        replay(agent, export, a.replay)
         return
     fixed: Optional[List[int]] = None
     if a.fixed:
@@ -541,7 +629,7 @@ def main(argv=None):
         build = (ap.run(app.BUILD) or "").strip() or "unknown"
         if a.enable and ap.run(f"echo 1 > {app.PARAM}") is None:
             raise SystemExit(f"could not switch the probe on: the driver on {a.host} (build {build}) has none.")
-        text = ap.run(app.READ_ALL)
+        text = app.read_settled(ap.run)  # the run's clock starts at the first frame after the switch
         if text is None:
             raise SystemExit(f"cannot reach the AP ({a.host}) over ssh. That alone says nothing about the AP: "
                              "check its cable and power.")
@@ -553,6 +641,10 @@ def main(argv=None):
         if not base["enabled"]:
             raise SystemExit(f"the probe on {a.host} is off (it switches off when the AP reboots). "
                              "Run again with --enable.")
+        if not base["glob"].get("clock_us"):
+            raise SystemExit(f"the AP has received no frame since the probe was switched on "
+                             f"({app.SETTLE_TRIES * app.SETTLE_WAIT_S:.0f} s), so the run has no clock to start "
+                             "from. Check the stations are up: ./scripts/demo.sh status")
         associated = set(lp.parse_station_dump(dump))
         slots = sorted(((n, m) for m, n in stations.items() if m in associated), key=lambda t: natural(t[0]))
         absent = sorted((n for m, n in stations.items() if m not in associated), key=natural)
@@ -578,7 +670,9 @@ def main(argv=None):
         log = open(log_path, "a")
         log.write(json.dumps({"header": True, "mode": "fixed" if fixed else ("live" if a.live else "dry"),
                               "fixed": fixed, "slots": [n for n, _ in slots], "epoch_s": epoch_s, "warmup": warmup,
-                              "epochs": epochs, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "driver_build": build,
+                              "epochs": epochs, "first_update_s": tl["first_update_s"],
+                              "base_clock_us": base["glob"]["clock_us"],
+                              "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "driver_build": build,
                               "agent": {"run": src.get("run_name"), "model_sha256": src["model_sha256"]},
                               "energy_model": export.get("energy_model"), "traffic": export.get("traffic")}) + "\n")
         mode = ("LIVE run, fixed schedule " + str(tuple(fixed))) if fixed else ("LIVE run" if a.live else "dry run")
@@ -644,7 +738,7 @@ def main(argv=None):
             if decision > epochs:  # live only: the last schedule's epoch is over; no decision
                 log.write(json.dumps({"final": True, "seconds": round(time.time() - t0, 1), "slots": [n for n, _ in slots],
                                       "inputs": real, "raw": raw[:len(slots) * F], "elapsed_ms": elapsed_ms,
-                                      "adopted": took_up}) + "\n")
+                                      "clock_us": clock, "adopted": took_up}) + "\n")
                 print(f"\n=== after the last decision, {time.time() - t0:.0f} s after start ===", file=sys.stderr)
                 print("\n".join(table(real, raw, slots, [r["bsr"] is None for r in real])), file=sys.stderr)
                 print(held, file=sys.stderr)
@@ -696,6 +790,7 @@ def main(argv=None):
                       "mode": "fixed" if fixed else ("live" if a.live else "dry"),
                       "p_schedule": probs[0], "p_assignment": probs[1],
                       "would_set": [list(x) for x in lines], "applied": applied, "elapsed_ms": elapsed_ms,
+                      "clock_us": clock,
                       "duty_in_force": in_force if decision > 1 else duty, "adopted": took_up,
                       "agreements": {n: agreements.get(m) for n, m in slots}, "driver_build": build,
                       "agent": {"run": src.get("run_name"), "model_sha256": src["model_sha256"]}}

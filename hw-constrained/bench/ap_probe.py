@@ -83,6 +83,34 @@ def split_all(text: str):
     return probe, stations, agreements
 
 
+SETTLE_TRIES, SETTLE_WAIT_S = 60, 0.5
+
+
+def read_settled(run) -> Optional[str]:
+    """READ_ALL, once the probe has a clock a run can start from.
+
+    The probe's clock (clock_us) is the chip time of the newest frame it has seen. Switching the
+    probe on clears it to 0, and it stays 0 until the next frame arrives. A start read taken in
+    that gap measures every later "last heard" from when the chip started (hours ago) instead of
+    from the start of the run (the lunch runs of 2026-12-05, before this was added). So read
+    again until a frame has arrived: under cfg1 that takes at most about a second.
+    None if the AP can't be reached; the last read if nothing arrived in time (clock still 0)."""
+    text = None
+    for k in range(SETTLE_TRIES):
+        if k:
+            time.sleep(SETTLE_WAIT_S)
+        text = run(READ_ALL)
+        if text is None:
+            return None
+        probe, _, _ = split_all(text)
+        if "# sta_probe" not in probe:
+            return text
+        now = parse_dump(probe)
+        if not now["enabled"] or now["glob"].get("clock_us", 0) > 0:
+            return text
+    return text
+
+
 def snapshot(base: Dict, now: Dict, stations: Dict[str, str], ap_rx: Optional[Dict[str, int]] = None,
              ap_rx_base: Optional[Dict[str, int]] = None) -> Dict:
     """The agent's inputs per station as the change since `base`, in frame_probe's key names."""
@@ -212,7 +240,7 @@ def main(argv=None):
                 raise SystemExit(f"could not switch the probe on: the driver on {a.host} (build {build}) has no "
                                  "sta_probe parameter. It needs 901-sta-probe.patch (bench/ap-probe/README.md).")
             print(f"probe switched on (table cleared) on {a.host}", file=sys.stderr)
-        text = ap.run(READ_ALL)
+        text = read_settled(ap.run)
         probe, dump, _ = split_all(text or "")
         if "# sta_probe" not in probe:
             raise SystemExit(f"no sta_probe file on {a.host}: its driver (build {build}) is not the patched one. "
@@ -221,6 +249,10 @@ def main(argv=None):
         if not base["enabled"]:
             raise SystemExit(f"the probe on {a.host} is off. Run again with --enable (that clears it), or on the AP: "
                              f"echo 1 > {PARAM}")
+        if not base["glob"].get("clock_us"):
+            raise SystemExit(f"the AP has received no frame since the probe was switched on "
+                             f"({SETTLE_TRIES * SETTLE_WAIT_S:.0f} s). Check the stations are up "
+                             "(./scripts/demo.sh status) before reading anything.")
         ap_rx_base = lp.parse_station_dump(dump)
         t0 = time.time()
         print(f"reading {a.host} every {a.epoch:.0f} s ...", file=sys.stderr)

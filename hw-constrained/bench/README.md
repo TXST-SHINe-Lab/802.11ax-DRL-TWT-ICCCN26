@@ -9,6 +9,7 @@ These tools run on the bench host (cnc-rpi), with the Python standard library al
 | `export_agent.py` | On the training machine: packs a trained agent (LSTM-PPO-HW or MLP-PPO-HW) into one `agent.json`. That file holds its layers, its observation scaling, the action tables, the episode timeline and reference steps. |
 | `agent_runner.py` | On the bench host: runs the agent. Each epoch it builds the observation from the AP's probe, runs the agent and prints the schedule it picks. By default it is a **dry run** that sends nothing to the AP. `--live` applies the agent's schedules, which needs Ahmed's OK. |
 | `score_runs.py` | On the bench host: scores the runner's logs, one episode each. It reports packets delivered, an energy estimate from ns-3's own radio current model, and energy per packet, grouped by what ran (the agent, a fixed schedule, or cfg1). |
+| `run_block.sh` | On the bench host: episodes of the agent, the best fixed schedule and cfg1, taking turns, so all three meet the same bench conditions. Needs Ahmed's OK. |
 | `frame_probe.py`, `live_probe.py` | The same inputs decoded from the sniffer's capture. The agent no longer reads them; they remain a way to check the AP's numbers against the air. |
 
 ## The agent on the bench (dry run)
@@ -43,7 +44,7 @@ Everything is measured at the AP, in ns-3's units, as `ap_observation.APObservat
 | 2 air time | The S1G duration of every PPDU the AP received from the station, from each frame's rate code. |
 | 3 errors | The chip hands the driver no damaged frames. **Stand-in:** the retries the AP saw, since each one means an earlier attempt failed. |
 | 4 frames received | Every frame the AP received from the station. |
-| 5 last heard | Time of its last frame, on the episode's clock. |
+| 5 last heard | Time of its last frame, on the episode's clock. The clock starts at the first frame the probe receives after it is switched on (see below). |
 | 9, 13 QoS packets | Data and null frames, which is what ns-3 counted. |
 | 6–8, 11–12 awake, asleep, duty | From the wake windows the AP actually has installed (its TWT agreements). |
 | 10 air time this epoch | The change in input 2 since the last decision. |
@@ -51,6 +52,14 @@ Everything is measured at the AP, in ns-3's units, as `ap_observation.APObservat
 Counts start with the run. The run's start stands for ns-3's first observation (9.216 s into the simulation; ns-3 began counting 1.5 s before that), and the first decision comes after the same warmup epochs as in training. Stations take the agent's slots in roster order; stations the AP has not associated are left out.
 
 In a dry run, the AP keeps its own schedule (cfg1 after a reboot), so inputs 6–8 describe cfg1, not the agent's choices. The runner also prints which inputs fall far outside anything training produced. The bench's iperf traffic, about 3 Mbit/s per station, is well above the training mix.
+
+**The run's clock.** The probe's clock is the chip time of the newest frame it has received. Switching the probe on (`--enable`) clears that clock to 0, and it stays 0 until the next frame arrives. Runs before this was fixed (runner `c64625a` and older, which includes the lunch runs of 2026-12-05) could take their start reading in that gap. Their "last heard" then counted from when the chip started (17,349 s at one decision) instead of from the start of the run, and the agent saw that input pinned at the clip value, 10, for every station. The AP's measurements were not affected. The runner now waits for the first frame before it starts the clock. It stops if none arrives within 30 s, and it records the starting clock in the log's header.
+
+To check whether the fault changed what the agent did, replay the logs. This needs no AP:
+```sh
+python3 ~/probe/agent_runner.py --agent ~/probe/agent.json --replay ~/probe/runs/agent_*.jsonl
+```
+For each log, the replay first runs the agent on the inputs exactly as logged, which must reproduce every logged pick. Where "last heard" is on the chip's clock, it runs the agent again with that input moved back onto the episode's clock, and reports in how many decisions the pick stays the same. The correction is good to a few seconds. Once a pick differs, the bench would have seen other inputs from then on, so later picks are only indicative.
 
 ### How it was checked
 
@@ -96,6 +105,25 @@ python3 ~/probe/score_runs.py ~/probe/runs/*.jsonl
 - **mJ/packet:** energy divided by delivered packets.
 
 The energy estimate leaves out what a power meter would add: the processor, waking up, and listening outside the windows. So use it to compare episodes with each other, not as a measured value.
+
+The table also shows **lost**, the sequence numbers a station used that never reached the AP, and **mostly**, the schedule applied most often. Two kinds of episode are kept apart from the rest:
+- **partial** episodes, which stopped before their last decision (or a live one before its final epoch), are listed but left out of the means;
+- agent episodes with the clock fault described above are grouped as **agent, bad clock**. Pool them with the others only if `--replay` shows the agent's picks unchanged.
+
+### A block of runs: agent, best fixed and cfg1 taking turns (needs Ahmed's OK)
+
+```sh
+setsid nohup ~/probe/run_block.sh 4 > ~/probe/runs/block.log 2>&1 < /dev/null &
+```
+Each round runs three episodes, about 30 minutes in all: the agent live, the best fixed schedule live, and a dry run on cfg1. The order turns by one each round, so no kind always runs first. The logs go in `~/probe/runs/block_<date>_<time>/`.
+- **One runner at a time:** it will not start while another runner, the lunch loop or another block is still running.
+- **Failures:** it stops after three failed episodes in a row.
+- **Stopping early:** `kill $(cat ~/probe/runs/block.pid)` stops the running episode too, and that episode puts cfg1 back.
+
+To score the block:
+```sh
+python3 ~/probe/score_runs.py ~/probe/runs/block_*/*.jsonl
+```
 
 ### The training traffic on the bench
 

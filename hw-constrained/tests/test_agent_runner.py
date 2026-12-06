@@ -215,10 +215,14 @@ if cmd.startswith("echo 1 >"):
 if "@@STATIONS" in cmd:
     t0 = float(open(on).read()) if os.path.exists(on) else time.time()
     T = (time.time() - t0) * 25.0 / 0.25          # bench seconds: one 25 s epoch per 0.25 s
-    clock = int(1e6 * (1000 + T))
+    clock = int(1e6 * (1000 + T))                 # the chip's clock: it started 1000 s before the switch
+    # Like the real probe: just after the switch, until the first frame, an empty table and clock 0.
+    quiet = os.path.join(state, "quiet")
+    if os.path.exists(quiet) and time.time() - t0 < float(open(quiet).read()):
+        clock = 0
     rows = []
     stas = __STAS__
-    for i, (name, mac) in enumerate(stas[:5]):
+    for i, (name, mac) in enumerate(stas[:5] if clock else []):
         k = i + 1
         good = int(88 * T * k / 3); data = int(86 * T * k / 3); null = good - data
         rows.append(f"{mac} {good} 0 {int(38000 * T * k / 3)} {clock - 170000 * i} -1 0 {data} {null} 0 0 "
@@ -530,3 +534,121 @@ def test_older_logs_without_a_header_or_data_counts_still_score(export, repo, tm
     assert a_["label"] == "agent" and d_["label"] == "cfg1"
     assert a_["delivered"] > 0 and any("QoS frames" in n for n in a_["notes"])   # fell back to data + null
     assert d_["delivered"] > 0 and not d_["notes"]
+
+
+def test_a_run_starts_its_clock_at_the_first_frame_after_the_switch(export, bench, tmp_path, monkeypatch):
+    """The lunch runs of 2026-12-05 took their start read just after --enable, while the probe's
+    clock was still 0: 'last heard' then ran on the chip's clock (hours) instead of the run's."""
+    _, path, _, _ = export
+    state, roster = bench
+    (state / "quiet").write_text("0.2")       # 20 bench seconds without a frame after the switch
+    monkeypatch.setattr(ar.app, "SETTLE_WAIT_S", 0.3)
+    log = tmp_path / "run.jsonl"
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--log", str(log)])
+    recs = [json.loads(l) for l in open(log)]
+    assert recs[0]["header"] and recs[0]["base_clock_us"] > 1000e6   # the chip had been up 1000 s
+    decided = [r for r in recs if "decision" in r]
+    assert len(decided) == 3
+    for r in decided:
+        for i in range(5):
+            last = r["raw"][i * 13 + 4]
+            assert 9.216e6 <= last < 9.216e6 + 200e6, (r["decision"], i, last)   # seconds into the run
+
+
+def test_a_probe_that_hears_nothing_stops_the_run_before_anything_changes(export, repo, monkeypatch):
+    _, path, _, _ = export
+    state, roster, r = repo
+    (state / "quiet").write_text("1e9")
+    monkeypatch.setattr(ar.app, "SETTLE_TRIES", 3)
+    monkeypatch.setattr(ar.app, "SETTLE_WAIT_S", 0.01)
+    with pytest.raises(SystemExit) as e:
+        ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--live", "--yes", "--repo", r])
+    assert "no frame since the probe was switched on" in str(e.value) and "demo.sh status" in str(e.value)
+    assert not (state / "applied.log").exists()
+
+
+def as_before_the_clock_fix(data, clean, faulty):
+    """The log runner c64625a would have written on the same bench: no header, every 'last heard'
+    on the chip's clock (off by the start read's clock), and the agent's picks on those inputs."""
+    recs = [json.loads(l) for l in open(clean)]
+    offset = recs[0]["base_clock_us"]
+    agent = ar.Agent(data)
+    agent.reset()
+    out = []
+    for r in recs[1:]:
+        if "raw" not in r:
+            out.append(r)    # the restore record
+            continue
+        n = len(r["slots"])
+        for i in range(n):
+            if r["raw"][i * 13 + 4] > 0:
+                r["raw"][i * 13 + 4] += offset
+                r["inputs"][i]["last"] += offset
+        r.pop("clock_us", None)
+        if "decision" in r:
+            neutral = [i * 13 for i, x in enumerate(r["inputs"]) if x.get("bsr") is None]
+            _, net = agent.scale(r["raw"], n, neutral)
+            logits, action = agent.step(net)
+            r.update(net=net[:n * 13], logits=logits, agent_action=action)
+            if r.get("mode") != "fixed":
+                r["action"] = action
+        out.append(r)
+    with open(faulty, "w") as f:
+        f.writelines(json.dumps(r) + "\n" for r in out)
+    return offset
+
+
+def test_replay_reproduces_a_log_and_finds_a_clock_fault(export, bench, tmp_path, capsys):
+    import score_runs as sr
+    data, path, _, _ = export
+    state, roster = bench
+    clean, faulty = tmp_path / "cfg1_1.jsonl", tmp_path / "cfg1_old.jsonl"
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--log", str(clean)])
+    offset = as_before_the_clock_fix(data, clean, faulty)
+    capsys.readouterr()
+    res = {x["episode"]: x for x in ar.replay(ar.Agent(data), data, [str(faulty), str(clean)])}
+    out = capsys.readouterr().out
+    c, f = res["cfg1_1.jsonl"], res["cfg1_old.jsonl"]
+    assert c["reproduced"] == c["decisions"] == 3 and c["clock_offset_s"] == 0 and c["corrected"] is None
+    assert f["reproduced"] == f["decisions"] == 3 and f["logit_diff"] < 1e-4
+    assert abs(f["clock_offset_s"] - offset / 1e6) < 30            # found to within seconds
+    assert f["corrected"] is not None and len(f["corrected"]) == 3
+    assert "on the chip's clock" in out and "nothing to correct" in out
+    # Moved back by exactly the fault, the inputs are the sound run's again, and so are the picks.
+    picks, _ = ar.replay_picks(ar.Agent(data), sr.read_log(str(faulty))["decisions"], offset,
+                               data["timeline"]["first_update_s"])
+    assert picks == [tuple(r["action"]) for r in sr.read_log(str(clean))["decisions"]]
+    # and from the command line
+    ar.main(["--agent", path, "--replay", str(faulty)])
+    assert "picks reproduced" in capsys.readouterr().out
+
+
+def test_scores_keep_bad_clock_and_partial_episodes_apart(export, repo, tmp_path, capsys):
+    import score_runs as sr
+    data, path, _, _ = export
+    state, roster, r = repo
+    clean, faulty, cut = tmp_path / "agent_1.jsonl", tmp_path / "agent_2.jsonl", tmp_path / "agent_3.jsonl"
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--live", "--yes", "--repo", r,
+             "--log", str(clean)])
+    offset = as_before_the_clock_fix(data, clean, faulty)
+    with open(cut, "w") as f:   # stopped during decision 3: no decision 3, no final epoch
+        f.writelines(l for l in open(clean) if '"final"' not in l and '"restored"' not in l
+                     and '"decision": 3,' not in l)
+    capsys.readouterr()
+    tl = data["timeline"]
+    sc = {p_.name: sr.score(sr.read_log(str(p_)), sr.ICCCN_MODEL, tl) for p_ in (clean, faulty, cut)}
+    assert sc["agent_1.jsonl"]["group"] == "agent" and not sc["agent_1.jsonl"]["partial"]
+    assert sc["agent_2.jsonl"]["group"] == "agent, bad clock" and not sc["agent_2.jsonl"]["partial"]
+    assert abs(sc["agent_2.jsonl"]["clock_offset_s"] - offset / 1e6) < 30
+    assert sc["agent_3.jsonl"]["partial"] and sc["agent_3.jsonl"]["last_decision"] == 2
+    # the measurements are the same: only the agent's input was off
+    assert sc["agent_2.jsonl"]["delivered"] == sc["agent_1.jsonl"]["delivered"]
+    assert abs(sc["agent_2.jsonl"]["energy_mj"] - sc["agent_1.jsonl"]["energy_mj"]) < 1e-9
+    import re
+    assert re.fullmatch(r"\d+,\d+ x\d+", sc["agent_1.jsonl"]["pick"])
+    sr.main([str(clean), str(faulty), str(cut), "--agent", path])
+    out = capsys.readouterr().out
+    assert "agent, bad clock" in out and "PARTIAL" in out
+    assert "left out: agent_3.jsonl, partial (its last decision is 2 of 3, and no final epoch)" in out
+    means = out.split("by what ran")[1]
+    assert re.search(r"\n  agent +1 episode\(s\)", means) and re.search(r"\n  agent, bad clock +1 episode\(s\)", means)

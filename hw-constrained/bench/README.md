@@ -173,7 +173,7 @@ EOF
 ```
 In a run, the runner prints `far outside training` for any input more than 5 sd from its training mean.
 
-**On the bench.** Flashing needs the station's USB on the bench host, and Ahmed's OK, as do live runs. From the hardware repo (`~/HaLow-TWT-hardware-implementation`):
+**On the bench.** Flashing needs Ahmed's OK, as do live runs, and the station's Micro-USB (ST-LINK) port plugged into the bench host: one board at a time, only while it is flashed. Nothing else here needs USB. From the hardware repo (`~/HaLow-TWT-hardware-implementation`):
 1. Get the image and the updated tools from the branch, with no run going:
    ```sh
    git fetch origin ee7331-agent
@@ -183,9 +183,12 @@ In a run, the runner prints `far outside training` for any input more than 5 sd 
    chmod +x ~/probe/run_block.sh
    ```
    `FETCH_HEAD` is the branch just fetched, however the clone tracks branches. The checksum must be `997f481645a6ed60f152f972483fddc5b942ed8b3fbc37e5578086a055708e68`.
-2. Flash one station first, the stream, at its training-average rate, then push the schedule:
+2. Flash one station first, the stream, at its training-average rate, with only its USB plugged in:
    ```sh
    ./scripts/make_standalone.sh sta5 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 750
+   ```
+   When it prints `READY: unplug USB and apply supply power`, move the board back to its power bank. That restarts it, so once it has rejoined (`ssh mmap iw dev wlan0 station dump | grep -c '^Station'` counts 5 again, with sta6 off), push the schedule:
+   ```sh
    ./scripts/demo.sh config 1
    ```
 3. Check that the AP sees its queue size:
@@ -197,12 +200,15 @@ In a run, the runner prints `far outside training` for any input more than 5 sd 
    ```sh
    python3 ~/probe/agent_runner.py --agent ~/probe/agent.json --roster config/stations.conf --enable --epochs 3
    ```
-5. Then the sensors, one at a time, at 51 kbit/s, and the schedule again:
+5. Then the sensors at 51 kbit/s, the same way: plug one in, run its line, and at `READY` move it back to its power bank before plugging in the next.
    ```sh
    ./scripts/make_standalone.sh sta1 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
    ./scripts/make_standalone.sh sta2 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
    ./scripts/make_standalone.sh sta3 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
    ./scripts/make_standalone.sh sta4 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
+   ```
+   With all five back on their power banks and the station count at 5, push the schedule once:
+   ```sh
    ./scripts/demo.sh config 1
    ```
 6. The A/B block (above), 4 rounds of four episodes, about 2 hours 40 minutes:
@@ -217,4 +223,4 @@ In a run, the runner prints `far outside training` for any input more than 5 sd 
    ```
    The replay runs each agent episode again with the training average in place of the reports, and says in how many decisions the agent would have picked the same.
 
-To go back to the fleet's image: `./scripts/make_standalone.sh sta5 firmware-backup/cli_standalone_v4.bin 192.168.1.1 30 750` (the sensors with `51`), then `./scripts/demo.sh config 1`.
+To go back to the fleet's image, flash it the same way, one board on USB at a time: `./scripts/make_standalone.sh sta5 firmware-backup/cli_standalone_v4.bin 192.168.1.1 30 750` (the sensors with `51`), each back on its power bank at `READY`, then `./scripts/demo.sh config 1`.

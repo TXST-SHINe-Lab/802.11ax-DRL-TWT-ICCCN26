@@ -9,7 +9,7 @@ These tools run on the bench host (cnc-rpi), with the Python standard library al
 | `export_agent.py` | On the training machine: packs a trained agent (LSTM-PPO-HW or MLP-PPO-HW) into one `agent.json`. That file holds its layers, its observation scaling, the action tables, the episode timeline and reference steps. |
 | `agent_runner.py` | On the bench host: runs the agent. Each epoch it builds the observation from the AP's probe, runs the agent and prints the schedule it picks. By default it is a **dry run** that sends nothing to the AP. `--live` applies the agent's schedules, which needs Ahmed's OK. |
 | `score_runs.py` | On the bench host: scores the runner's logs, one episode each. It reports packets delivered, an energy estimate from ns-3's own radio current model, and energy per packet, grouped by what ran (the agent, a fixed schedule, or cfg1). |
-| `run_block.sh` | On the bench host: episodes of the agent, the best fixed schedule and cfg1, taking turns, so all three meet the same bench conditions. Needs Ahmed's OK. |
+| `run_block.sh` | On the bench host: episodes of the agent, the best fixed schedule and cfg1, taking turns, so all of them meet the same bench conditions. It can add the agent on the training average for its queue-size input, for an A/B on that input. Needs Ahmed's OK. |
 | `frame_probe.py`, `live_probe.py` | The same inputs decoded from the sniffer's capture. The agent no longer reads them; they remain a way to check the AP's numbers against the air. |
 
 ## The agent on the bench (dry run)
@@ -40,7 +40,7 @@ Everything is measured at the AP, in ns-3's units, as `ap_observation.APObservat
 
 | Input | On the bench |
 |---|---|
-| 1 queue size | No station fills the Queue Size field. **Stand-in:** the training average, so the network gets exactly 0 for it. |
+| 1 queue size | The Queue Size the station last reported in a QoS Data frame: its buffered traffic, in 256-byte units, as ns-3's stations reported it. Only station firmware built with `BSR=1` fills it (see [Queue size from the stations](#queue-size-from-the-stations-input-1)). **Stand-in** for a station that reports none, as on the fleet's v4 image: the training average, so the network gets exactly 0 for it. `--standin-bsr` gives every station the stand-in. |
 | 2 air time | The S1G duration of every PPDU the AP received from the station, from each frame's rate code. |
 | 3 errors | The chip hands the driver no damaged frames. **Stand-in:** the retries the AP saw, since each one means an earlier attempt failed. |
 | 4 frames received | Every frame the AP received from the station. |
@@ -110,6 +110,8 @@ The table also shows **lost**, the sequence numbers a station used that never re
 - **partial** episodes, which stopped before their last decision (or a live one before its final epoch), are listed but left out of the means;
 - agent episodes with the clock fault described above are grouped as **agent, bad clock**. Pool them with the others only if `--replay` shows the agent's picks unchanged.
 
+Agent episodes that gave the agent queue sizes the stations reported are grouped as **agent, real queue size**. Plain **agent** episodes had the training average for that input.
+
 ### A block of runs: agent, best fixed and cfg1 taking turns (needs Ahmed's OK)
 
 ```sh
@@ -119,6 +121,12 @@ Each round runs three episodes, about 30 minutes in all: the agent live, the bes
 - **One runner at a time:** it will not start while another runner, the lunch loop or another block is still running.
 - **Failures:** it stops after three failed episodes in a row.
 - **Stopping early:** `kill $(cat ~/probe/runs/block.pid)` stops the running episode too, and that episode puts cfg1 back.
+
+When the stations report their queue size, `KINDS` adds a fourth kind of episode, `agent-avg`: the agent live with `--standin-bsr`, so it gets the training average for that input, as before the stations reported it. Both agent kinds then run on the same firmware, which makes this the A/B for that input:
+```sh
+KINDS="agent agent-avg fixed cfg1" setsid nohup ~/probe/run_block.sh 4 > ~/probe/runs/block.log 2>&1 < /dev/null &
+```
+Each round is then four episodes, about 40 minutes.
 
 To score the block:
 ```sh
@@ -140,3 +148,70 @@ To set a rate, the station's USB console must be on the bench host. Then, from t
 ./scripts/make_standalone.sh --no-flash sta1 firmware-backup/cli_standalone_v4.bin 192.168.1.1 30 <kbit/s>
 ```
 This re-provisions the station without flashing it, resets it, and checks that it associates and sends. After the last station, push the schedule with `./scripts/demo.sh config 1`, as after any reset.
+
+### Queue size from the stations (input 1)
+
+In ns-3 every station put its queue size in the QoS Control field of each data frame it sent (`QosFrameExchangeManager::SetQueueSize`), and the AP read it. The stations' stock firmware leaves that field empty. The station firmware patch `agent/firmware/0004-STA-report-buffered-traffic-in-the-QoS-Control-Queue.patch`, in the lab's hardware repository, fills it when the firmware is built with `make BSR=1`:
+- **What it counts:** the frame being sent, the frames still in the station's TX queue, and the frames its driver holds (queued for the chip, or in the chip with no TX status yet), each as the MPDU it is on air. ns-3 counts the same: every MPDU still queued, the one being sent included.
+- **Units:** as in ns-3, ceil(min(bytes, 64,769) / 256), so 254 means more than 64,768 bytes. One 1,460-byte iperf packet is a 1,526-byte MPDU: 6 units. A training sensor's 200-byte packet was 2 units, so the same backlog in packets reads about three times higher on the bench.
+- **When it is measured:** as the station builds each frame, which is when the frame leaves the station's host processor for the radio. When the chip pauses the host's traffic for a TWT sleep, iperf waits in the network stack, so its backlog reaches the queue when the next window opens. In ns-3 the application kept queueing during the sleep.
+- **Without `BSR=1`** the patched source builds the same image as before, apart from its build time.
+
+The AP's probe already reads the field. `ap_probe.py` shows it in its `1 BSR_BE` column, in bytes. The runner gives it to the agent in 256-byte units wherever a station reports one, and its table shows it in the `queue` column, with a `+` where the agent got the training average instead. Each decision's log keeps what every station reported, also with `--standin-bsr`.
+
+**What the agent expects.** This prints the training mean and spread of input 1 for the first five slots (stations take the slots in roster order), in 256-byte units:
+```sh
+python3 - <<'EOF'
+import json, math, os
+d = json.load(open(os.path.expanduser("~/probe/agent.json")))
+fz, vn, per = d["fixed_zscore"], d["vecnormalize"], d["observation"]["per_sta"]
+den = fz["std"][0] + fz["eps"]
+for i in range(5):
+    j = i * per
+    print(f"slot {i + 1}: mean {fz['mean'][0] + den * vn['mean'][j]:.1f}, sd {den * math.sqrt(vn['var'][j]):.1f}")
+EOF
+```
+In a run, the runner prints `far outside training` for any input more than 5 sd from its training mean.
+
+**On the bench.** Flashing needs the station's USB on the bench host, and Ahmed's OK, as do live runs. From the hardware repo (`~/HaLow-TWT-hardware-implementation`):
+1. Get the image and the updated tools from the branch:
+   ```sh
+   git fetch origin ee7331-agent
+   git show origin/ee7331-agent:agent/firmware/cli_standalone_v4_bsr.bin > ~/probe/cli_standalone_v4_bsr.bin
+   sha256sum ~/probe/cli_standalone_v4_bsr.bin
+   for f in agent_runner.py score_runs.py run_block.sh; do git show origin/ee7331-agent:agent/bench/$f > ~/probe/$f; done
+   chmod +x ~/probe/run_block.sh
+   ```
+   The checksum must be `997f481645a6ed60f152f972483fddc5b942ed8b3fbc37e5578086a055708e68`.
+2. Flash one station first, the stream, at its training-average rate, then push the schedule:
+   ```sh
+   ./scripts/make_standalone.sh sta5 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 750
+   ./scripts/demo.sh config 1
+   ```
+3. Check that the AP sees its queue size:
+   ```sh
+   python3 ~/probe/ap_probe.py --roster config/stations.conf --epoch 10 --epochs 3
+   ```
+   sta5's `1 BSR_BE` should show multiples of 256 (1536 is one packet), and the other stations `unknown`. If sta5 shows `unknown` too, check first that its `4 RX MPDUs` grow, so that it is associated and sending, before blaming the firmware.
+4. A dry run shows what the agent would get and pick:
+   ```sh
+   python3 ~/probe/agent_runner.py --agent ~/probe/agent.json --roster config/stations.conf --enable --epochs 3
+   ```
+5. Then the sensors, one at a time, at 51 kbit/s, and the schedule again:
+   ```sh
+   ./scripts/make_standalone.sh sta1 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta2 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta3 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta4 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
+   ./scripts/demo.sh config 1
+   ```
+6. The A/B block (above), its score, and what the reports changed in the agent's picks:
+   ```sh
+   KINDS="agent agent-avg fixed cfg1" setsid nohup ~/probe/run_block.sh 4 > ~/probe/runs/block.log 2>&1 < /dev/null &
+   B=$(ls -d ~/probe/runs/block_*/ | tail -1)     # the newest block
+   python3 ~/probe/score_runs.py "$B"*.jsonl
+   python3 ~/probe/agent_runner.py --agent ~/probe/agent.json --replay "$B"agent_*.jsonl --standin-bsr
+   ```
+   The replay runs each agent episode again with the training average in place of the reports, and says in how many decisions the agent would have picked the same.
+
+To go back to the fleet's image: `./scripts/make_standalone.sh sta5 firmware-backup/cli_standalone_v4.bin 192.168.1.1 30 750` (the sensors with `51`), then `./scripts/demo.sh config 1`.

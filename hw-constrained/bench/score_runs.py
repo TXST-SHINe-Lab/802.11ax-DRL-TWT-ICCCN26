@@ -21,7 +21,10 @@ the last decision, in a dry run the last decision.
   mJ/packet   energy / delivered, the quantity ns-3's evaluation reports per episode
 
 Episodes are grouped by what ran: the agent (live), a fixed schedule (agent_runner.py
---fixed), or the AP's own schedule (a dry run; "cfg1" when that is what the AP held).
+--fixed), or the AP's own schedule (a dry run; "cfg1" when that is what the AP held). The
+agent's episodes in which stations reported their queue size and the agent used it (firmware
+built with BSR=1, no --standin-bsr) form "agent, real queue size"; plain "agent" had the
+training average for that input.
 
 Two kinds of episode are kept out of the group means:
   partial     it stopped before its last decision (or a live one before its final epoch)
@@ -83,6 +86,12 @@ def label_of(log: Dict) -> str:
     if agr and all(a == CFG1 for a in agr):
         return "cfg1"
     return "AP's schedule"
+
+
+def queue_used(log: Dict) -> bool:
+    """Whether a decision gave the agent a queue size a station reported (not the training average)."""
+    return any(not r.get("standin_bsr") and any(x.get("bsr") is not None for x in r.get("inputs") or [])
+               for r in log["decisions"])
 
 
 def timing(log: Dict, timeline: Optional[Dict] = None) -> Tuple[float, int, float, int]:
@@ -172,7 +181,8 @@ def score(log: Dict, model: Dict[str, float], timeline: Optional[Dict] = None) -
     delivered = sum(s["delivered"] for s in stations)
     energy = sum(s["energy_mj"] for s in stations)
     return {"episode": os.path.basename(log["path"]), "label": label, "epochs": len(later),
-            "group": label + (", bad clock" if label == "agent" and offset_s else ""),
+            "group": label + (", bad clock" if label == "agent" and offset_s else "")
+                     + (", real queue size" if label == "agent" and queue_used(log) else ""),
             "clock_offset_s": offset_s, "partial": partial, "planned": planned, "last_decision": last_decision,
             "pick": pick, "has_final": log["final"] is not None, "window_s": window_s, "delivered": delivered,
             "energy_mj": energy,
@@ -217,12 +227,13 @@ def main(argv=None):
     if not scores:
         raise SystemExit("nothing to score")
 
-    hdr = (f"{'episode':<24}{'ran':<18}{'epochs':>7}{'delivered':>10}{'pkt/s':>8}{'energy mJ':>11}{'mJ/pkt':>8}"
+    w = max([18] + [len(s["group"]) + 1 for s in scores])  # "agent, real queue size" is wider than the rest
+    hdr = (f"{'episode':<24}{'ran':<{w}}{'epochs':>7}{'delivered':>10}{'pkt/s':>8}{'energy mJ':>11}{'mJ/pkt':>8}"
            f"{'duty':>7}{'retries':>8}{'lost':>6}  {'mostly':<10}")
     print(hdr)
     print("-" * len(hdr))
     for s in scores:
-        print(f"{s['episode']:<24}{s['group']:<18}{s['epochs']:>7}{s['delivered']:>10}"
+        print(f"{s['episode']:<24}{s['group']:<{w}}{s['epochs']:>7}{s['delivered']:>10}"
               f"{s['packets_s']:>8.2f}{s['energy_mj']:>11.1f}{s['mj_per_packet']:>8.3f}{100 * s['duty']:>6.1f}%"
               f"{s['retries']:>8}{s['never_heard']:>6}  {s['pick']:<10}" + ("  PARTIAL" if s["partial"] else ""))
         if a.by_station:
@@ -242,7 +253,7 @@ def main(argv=None):
         eps = mean_sd([s["energy_mj"] / s["window_s"] for s in group])
         duty = mean_sd([s["duty"] for s in group])
         lost = mean_sd([s["never_heard"] / s["window_s"] for s in group])
-        print(f"  {label:<18} {len(group)} episode(s): {mpp[0]:.3f} +- {mpp[1]:.3f} mJ/packet, "
+        print(f"  {label:<{w}} {len(group)} episode(s): {mpp[0]:.3f} +- {mpp[1]:.3f} mJ/packet, "
               f"{pps[0]:.2f} +- {pps[1]:.2f} packets/s, {eps[0]:.1f} +- {eps[1]:.1f} mJ/s, "
               f"awake {100 * duty[0]:.1f}%, lost {lost[0]:.2f}/s")
     for s in scores:

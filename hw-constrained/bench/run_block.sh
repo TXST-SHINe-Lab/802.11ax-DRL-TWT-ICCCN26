@@ -1,18 +1,23 @@
 #!/bin/bash
 # run_block.sh - Bench episodes of the agent, ns-3's best fixed schedule and cfg1, taking turns.
 #
-#   ~/probe/run_block.sh 4        4 rounds, about 2 hours; logs in ~/probe/runs/block_<date>_<time>/
+#   ~/probe/run_block.sh 4        4 rounds of 3 episodes, about 2 hours; logs in ~/probe/runs/block_<date>_<time>/
 #
 # It runs the agent_runner.py next to it, so it works from ~/probe or from a checkout. The
 # agent (agent.json) and the logs stay in ~/probe; the hardware repo is ~/HaLow-TWT-hardware-implementation.
 #
-# Each round runs one episode of each, so all three meet the same bench conditions, and the
-# order turns by one every round (agent fixed cfg1, then fixed cfg1 agent, then cfg1 agent fixed):
-#   agent   the agent, live (agent_runner.py --live)
-#   fixed   ns-3's best fixed schedule, live (agent_runner.py --fixed best): same warmup, timing
-#           and restore as the agent's episode; the agent's picks are only logged
-#   cfg1    a dry run on cfg1: nothing is sent to the AP
+# Each round runs one episode of each, so all meet the same bench conditions, and the order
+# turns by one every round (agent fixed cfg1, then fixed cfg1 agent, then cfg1 agent fixed):
+#   agent      the agent, live (agent_runner.py --live), on every input the stations give it
+#   fixed      ns-3's best fixed schedule, live (agent_runner.py --fixed best): same warmup, timing
+#              and restore as the agent's episode; the agent's picks are only logged
+#   cfg1       a dry run on cfg1: nothing is sent to the AP
+#   agent-avg  only when asked for: the agent, live, with the training average for its queue-size
+#              input even where stations report one (--standin-bsr): the A/B for that input
 # Every live episode puts cfg1 back when it ends, also when it is stopped.
+#
+# KINDS picks the episodes and their order, e.g. with stations that report their queue size:
+#   KINDS="agent agent-avg fixed cfg1" ~/probe/run_block.sh 4      (four per round)
 #
 # It changes the AP's schedule: only with Ahmed's OK, and nobody else changing it meanwhile.
 # Start it so a closed terminal doesn't stop it:
@@ -22,7 +27,12 @@
 
 set -u
 rounds=${1:-}
-case "$rounds" in ''|*[!0-9]*|0) echo "usage: $0 ROUNDS   (each round is three episodes, about 30 minutes)" >&2; exit 2 ;; esac
+case "$rounds" in ''|*[!0-9]*|0) echo "usage: $0 ROUNDS   (each round is one episode of each kind, about 10 minutes each)" >&2; exit 2 ;; esac
+read -r -a kinds <<< "${KINDS:-agent fixed cfg1}"
+[ "${#kinds[@]}" -ge 1 ] || { echo "KINDS is empty" >&2; exit 2; }
+for k in "${kinds[@]}"; do
+  case "$k" in agent|agent-avg|fixed|cfg1) ;; *) echo "unknown kind in KINDS: $k (agent, agent-avg, fixed, cfg1)" >&2; exit 2 ;; esac
+done
 HERE=$(cd "$(dirname "$0")" && pwd)
 PROBE=${PROBE:-$HOME/probe}
 REPO=${REPO:-$HOME/HaLow-TWT-hardware-implementation}
@@ -66,14 +76,14 @@ stop() {
 }
 trap stop TERM INT HUP
 
-kinds=(agent fixed cfg1)
 fails=0
 episode() {  # kind round
   local kind=$1 i=$2 args=()
   case $kind in
-    agent) args=(--live --yes) ;;
-    fixed) args=(--fixed best --yes) ;;
-    cfg1)  args=() ;;
+    agent)     args=(--live --yes) ;;
+    agent-avg) args=(--live --yes --standin-bsr) ;;
+    fixed)     args=(--fixed best --yes) ;;
+    cfg1)      args=() ;;
   esac
   echo "=== round $i of $rounds: $kind, $(date)"
   "$PYTHON" "$RUNNER" --agent "$PROBE/agent.json" --roster config/stations.conf --enable \
@@ -90,10 +100,11 @@ episode() {  # kind round
   child=""
 }
 
-echo "=== $rounds round(s) of agent, best fixed and cfg1 episodes; logs in $out"
+n=${#kinds[@]}
+echo "=== $rounds round(s) of ${kinds[*]} episodes; logs in $out"
 for i in $(seq 1 "$rounds"); do
-  for j in 0 1 2; do
-    episode "${kinds[$(( (i - 1 + j) % 3 ))]}" "$i"
+  for j in $(seq 0 $((n - 1))); do
+    episode "${kinds[$(( (i - 1 + j) % n ))]}" "$i"
     if [ "$fails" -ge 3 ]; then
       echo "=== three episodes in a row failed: stopping. Check the AP and the stations (./scripts/preflight.sh)."
       exit 1

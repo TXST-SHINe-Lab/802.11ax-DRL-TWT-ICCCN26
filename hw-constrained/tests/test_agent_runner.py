@@ -222,10 +222,13 @@ if "@@STATIONS" in cmd:
         clock = 0
     rows = []
     stas = __STAS__
+    bsr_file = os.path.join(state, "bsr")          # firmware built with BSR=1: a Queue Size in every data frame
+    bsr = int(open(bsr_file).read()) if os.path.exists(bsr_file) else -1
     for i, (name, mac) in enumerate(stas[:5] if clock else []):
         k = i + 1
         good = int(88 * T * k / 3); data = int(86 * T * k / 3); null = good - data
-        rows.append(f"{mac} {good} 0 {int(38000 * T * k / 3)} {clock - 170000 * i} -1 0 {data} {null} 0 0 "
+        q, qs = (bsr, data) if bsr >= 0 and i > 0 else (-1, 0)
+        rows.append(f"{mac} {good} 0 {int(38000 * T * k / 3)} {clock - 170000 * i} {q} {qs} {data} {null} 0 0 "
                     f"{int(T / 2)} {int(17 * T)} {int(88 * T)} 0 {data} {int(14 * T)} 1/3/7/1")
     frames = sum(int(r.split()[1]) for r in rows)
     print("# driver build f4c2883315aa")
@@ -652,3 +655,68 @@ def test_scores_keep_bad_clock_and_partial_episodes_apart(export, repo, tmp_path
     assert "left out: agent_3.jsonl, partial (its last decision is 2 of 3, and no final epoch)" in out
     means = out.split("by what ran")[1]
     assert re.search(r"\n  agent +1 episode\(s\)", means) and re.search(r"\n  agent, bad clock +1 episode\(s\)", means)
+
+
+def test_reported_queue_sizes_reach_the_agent_unless_the_stand_in_is_asked_for(export, bench, tmp_path, capsys):
+    """Firmware built with BSR=1 fills the Queue Size field; the agent gets it as input 1, in
+    256-byte units, where a station reports one, and the training average elsewhere or with
+    --standin-bsr. The log keeps what each station reported either way, and --replay
+    --standin-bsr says what the reports changed."""
+    import re
+    data, path, _, _ = export
+    state, roster = bench
+    (state / "bsr").write_text("1536")   # 6 units: one 1,460-byte iperf packet is a 1,526-byte MPDU
+    used, avg = tmp_path / "used.jsonl", tmp_path / "avg.jsonl"
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--log", str(used)])
+    err = capsys.readouterr().err
+    recs = [json.loads(l) for l in open(used)]
+    assert recs[0]["standin_bsr"] is False
+    for r in recs[1:]:
+        assert [x["bsr"] for x in r["inputs"]] == [None, 6.0, 6.0, 6.0, 6.0] and r["standin_bsr"] is False
+        assert abs(r["net"][0]) < 1e-6                                  # sta1 reports none: the average
+        assert all(r["raw"][i * 13] == 6.0 and abs(r["net"][i * 13]) > 1e-3 for i in range(1, 5))
+    assert re.search(r"\nsta1 +-\+ ", err) and re.search(r"\nsta2 +6  ", err)
+    assert "+ queue: the agent got the training average, as the station reports none" in err
+
+    ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--standin-bsr", "--log", str(avg)])
+    err = capsys.readouterr().err
+    recs = [json.loads(l) for l in open(avg)]
+    assert recs[0]["standin_bsr"] is True
+    for r in recs[1:]:
+        assert [x["bsr"] for x in r["inputs"]] == [None, 6.0, 6.0, 6.0, 6.0] and r["standin_bsr"] is True
+        assert all(abs(r["net"][i * 13]) < 1e-6 for i in range(5))      # every station: the average
+    assert re.search(r"\nsta2 +6\+ ", err) and "+ queue: the agent got the training average (--standin-bsr)" in err
+
+    res = {x["episode"]: x for x in ar.replay(ar.Agent(data), data, [str(used), str(avg)], standin=True)}
+    out = capsys.readouterr().out
+    u, v = res["used.jsonl"], res["avg.jsonl"]
+    assert u["reproduced"] == u["decisions"] == 3 and v["reproduced"] == v["decisions"] == 3  # each as logged
+    assert u["standin"] is not None and len(u["standin"]) == 3 and v["standin"] is None
+    assert "reported in 3 of 3 decisions; with the training average instead, the agent picks the same in" in out
+    assert "no reported queue size reached the agent; nothing to compare" in out
+    # the stand-in replay is the logged run with every report taken away
+    import score_runs as sr
+    blank = [dict(r, inputs=[dict(x, bsr=None) for x in r["inputs"]]) for r in sr.read_log(str(used))["decisions"]]
+    picks, _ = ar.replay_picks(ar.Agent(data), blank, 0.0, data["timeline"]["first_update_s"])
+    assert picks == u["standin"]
+    ar.main(["--agent", path, "--replay", str(used), "--standin-bsr"])
+    assert "with the training average instead" in capsys.readouterr().out
+
+
+def test_the_agents_episodes_on_reported_queue_sizes_score_as_a_group_of_their_own(export, repo, tmp_path, capsys):
+    import score_runs as sr
+    _, path, _, _ = export
+    state, roster, r = repo
+    (state / "bsr").write_text("3072")
+    runs = {"agent_q.jsonl": [], "agent_avg.jsonl": ["--standin-bsr"]}
+    for name, extra in runs.items():
+        ar.main(["--agent", path, "--roster", roster, "--enable", "--epoch", "0.25", "--epochs", "2", "--live",
+                 "--yes", "--repo", r, "--log", str(tmp_path / name)] + extra)
+    capsys.readouterr()
+    sc = {n: sr.score(sr.read_log(str(tmp_path / n)), sr.ICCCN_MODEL) for n in runs}
+    assert sc["agent_q.jsonl"]["group"] == "agent, real queue size"
+    assert sc["agent_avg.jsonl"]["group"] == "agent"          # as on the stations that report none
+    sr.main([str(tmp_path / n) for n in runs])
+    out = capsys.readouterr().out.split("by what ran")[1]
+    import re
+    assert re.search(r"\n  agent, real queue size +1 episode\(s\)", out) and re.search(r"\n  agent +1 episode\(s\)", out)

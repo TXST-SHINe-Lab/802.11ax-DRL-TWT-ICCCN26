@@ -22,7 +22,12 @@ the same way (score_runs.py). The agent still runs alongside and its picks are l
 
 --replay LOG... needs no AP: it runs the agent again over logged episodes, as logged and with a
 'last heard' clock fault corrected (runs started before the probe's first frame, runner c64625a
-and older), and says whether the agent's picks would have changed.
+and older), and says whether the agent's picks would have changed. With --standin-bsr it also
+runs them with the training average in place of every queue size the stations reported.
+
+--standin-bsr gives the agent the training average for input 1 even where stations report a
+queue size: the same input as on stations that report none, for A/B episodes on one firmware.
+The log still records what each station reported.
 
 agent.json comes from export_agent.py on the machine that trained the agent (LSTM-PPO-HW or
 MLP-PPO-HW, whichever goes to the bench). Before acting,
@@ -30,7 +35,11 @@ this replays the reference steps stored in it and stops if its own arithmetic do
 the trained policy's actions.
 
 Everything the agent sees is measured at the AP, as in training:
-  1 queue size        no station reports one: the training average stands in (network input 0)
+  1 queue size        the Queue Size the station last reported in a QoS Data frame (its
+                      buffered traffic, in 256-byte units), as ns-3's stations reported it.
+                      A station that reports none (firmware built without BSR=1) gets the
+                      training average (network input 0), as does every station with
+                      --standin-bsr
   2 air time          the S1G duration of every PPDU the AP received from the station
   3 errors            the chip hands over no damaged frames; retries the AP saw stand in
                       (each one means an earlier attempt failed)
@@ -388,17 +397,22 @@ def outliers(net: List[float], slots, clip: float, limit: float = 5.0) -> List[s
     return out
 
 
-def table(real: List[Dict], raw: List[float], slots, standin_bsr: List[bool]) -> List[str]:
-    lines = [f"{'station':<9}{'air time':>9}{'frames':>8}{'errors*':>8}{'last heard':>11}{'QoS pkts':>9}{'duty':>7}",
-             f"{'':<9}{'ms':>9}{'':>8}{'':>8}{'s':>11}{'':>9}{'':>7}"]
+def table(real: List[Dict], raw: List[float], slots, standin_bsr: List[bool], forced: bool = False) -> List[str]:
+    """The inputs per station. queue: the Queue Size it last reported, in 256-byte units ('-': none
+    yet); a '+' marks a station whose agent input was the training average instead."""
+    lines = [f"{'station':<9}{'queue':>7}{'air time':>9}{'frames':>8}{'errors*':>8}{'last heard':>11}"
+             f"{'QoS pkts':>9}{'duty':>7}",
+             f"{'':<9}{'x256 B':>7}{'ms':>9}{'':>8}{'':>8}{'s':>11}{'':>9}{'':>7}"]
     for i, ((name, _), c) in enumerate(zip(slots, real)):
         duty = raw[i * F + 7]
-        lines.append(f"{name:<9}{c['airtime'] / 1000:>9.1f}{c['frames']:>8.0f}{c['errors']:>8.0f}"
+        queue = ("-" if c["bsr"] is None else f"{c['bsr']:.0f}") + ("+" if standin_bsr[i] else " ")
+        lines.append(f"{name:<9}{queue:>7}{c['airtime'] / 1000:>9.1f}{c['frames']:>8.0f}{c['errors']:>8.0f}"
                      f"{c['last'] / 1e6:>11.2f}{c['qos']:>9.0f}{100 * duty:>6.1f}%")
-    note = "* errors: retries the AP saw, standing in for damaged frames"
+    notes = ["* errors: retries the AP saw, standing in for damaged frames"]
     if any(standin_bsr):
-        note += "; queue size: the training average"
-    return lines + [note]
+        notes.append("+ queue: the agent got the training average"
+                     + (" (--standin-bsr)" if forced else ", as the station reports none"))
+    return lines + notes
 
 
 class Applier:
@@ -460,10 +474,17 @@ def confirm(a, slots, warmup: int, epochs: int, epoch_s: float, restore: str, fi
         raise SystemExit("not started; nothing was changed.")
 
 
-def replay_picks(agent: Agent, decisions: List[Dict], shift_us: float, first_s: float) -> Tuple[List[Tuple], float]:
+def reported_queue_used(r: Dict) -> bool:
+    """Whether a logged decision gave the agent a queue size a station reported."""
+    return not r.get("standin_bsr") and any(x.get("bsr") is not None for x in r.get("inputs") or [])
+
+
+def replay_picks(agent: Agent, decisions: List[Dict], shift_us: float, first_s: float,
+                 standin: bool = False) -> Tuple[List[Tuple], float]:
     """The agent's picks over logged decision records, from a fresh start, with every heard
     station's "last heard" moved back by shift_us (0: the inputs exactly as logged). Also the
-    largest difference from the logged logits, when the inputs are the logged ones."""
+    largest difference from the logged logits, when the inputs are the logged ones. standin: the
+    training average for input 1 everywhere, in place of the queue sizes stations reported."""
     agent.reset()
     picks, d_logit = [], 0.0
     for r in decisions:
@@ -474,16 +495,17 @@ def replay_picks(agent: Agent, decisions: List[Dict], shift_us: float, first_s: 
             if raw[j] > 0:
                 v = raw[j] - shift_us
                 raw[j] = v if v >= first_s * 1e6 else 0.0  # heard only before the run: as if unheard
-        neutral = [i * F for i, x in enumerate(r["inputs"]) if x.get("bsr") is None]
+        neutral = [i * F for i, x in enumerate(r["inputs"])
+                   if x.get("bsr") is None or r.get("standin_bsr") or standin]
         _, net = agent.scale(raw, n, neutral)
         logits, action = agent.step(net)
-        if not shift_us and r.get("logits"):
+        if not shift_us and not standin and r.get("logits"):
             d_logit = max([d_logit] + [abs(u - v) for u, v, m in zip(logits, r["logits"], agent.masked) if not m])
         picks.append(tuple(action))
     return picks, d_logit
 
 
-def replay(agent: Agent, export: Dict, paths: Sequence[str]) -> List[Dict]:
+def replay(agent: Agent, export: Dict, paths: Sequence[str], standin: bool = False) -> List[Dict]:
     """Run the agent again over logged episodes, without the AP.
 
     First on the inputs exactly as logged: that must give the logged picks, or this agent file is
@@ -491,7 +513,10 @@ def replay(agent: Agent, export: Dict, paths: Sequence[str]) -> List[Dict]:
     the episode's (runs started before the probe's first frame, runner c64625a and older), once
     more with it moved back by the amount score_runs.clock_offset_us finds (good to a few
     seconds). The same picks mean the clock fault did not change what the agent did. After a
-    first different pick the bench would have seen other inputs, so later picks are indicative."""
+    first different pick the bench would have seen other inputs, so later picks are indicative.
+
+    standin: where the agent was given queue sizes the stations reported, once more with the
+    training average in their place, which says what the reports changed."""
     import score_runs as sr
     tl = export["timeline"]
     mine = export["source"]["model_sha256"]
@@ -511,7 +536,8 @@ def replay(agent: Agent, export: Dict, paths: Sequence[str]) -> List[Dict]:
         same_logged = sum(x == y for x, y in zip(as_logged, logged))
         res = {"episode": name, "label": sr.label_of(log), "decisions": len(decisions), "reproduced": same_logged,
                "logit_diff": d_logit, "clock_offset_s": shift / 1e6, "logged": logged, "corrected": None,
-               "same": None, "first_change": None}
+               "same": None, "first_change": None, "standin": None, "standin_same": None,
+               "standin_first_change": None}
         print(f"\n{name} ({res['label']}, {len(decisions)} decisions)")
         if ran and ran != mine:
             print(f"  NOTE: it ran model {ran[:12]}; this agent file is model {mine[:12]}.")
@@ -530,11 +556,30 @@ def replay(agent: Agent, export: Dict, paths: Sequence[str]) -> List[Dict]:
                   + ("" if change is None else
                      f"; the first change is decision {change[0]}: {change[1]} instead of {change[2]} (later "
                      "picks would have met other inputs on the bench, so they are only indicative)"))
+        if standin:
+            used = sum(1 for r in decisions if reported_queue_used(r))
+            if not used:
+                print("  queue size: no reported queue size reached the agent; nothing to compare")
+            else:
+                alt, _ = replay_picks(agent, decisions, 0.0, first_s, standin=True)
+                same = sum(x == y for x, y in zip(alt, logged))
+                change = next(((r["decision"], x, y) for r, x, y in zip(decisions, alt, logged) if x != y), None)
+                res.update(standin=alt, standin_same=same, standin_first_change=change)
+                print(f"  queue size: reported in {used} of {len(decisions)} decisions; with the training average "
+                      f"instead, the agent picks the same in {same} of {len(decisions)}"
+                      + ("" if change is None else
+                         f"; the first change is decision {change[0]}: {change[1]} instead of {change[2]} (later "
+                         "picks would have met other inputs on the bench, so they are only indicative)"))
         results.append(res)
     hit = [r for r in results if r["corrected"] is not None and r["label"] == "agent"]
     if hit:
         kept = sum(1 for r in hit if r["same"] == r["decisions"] and r["reproduced"] == r["decisions"])
         print(f"\nagent episodes with the clock fault: {len(hit)}; every pick unchanged when it is corrected: {kept}.")
+    used = [r for r in results if r["standin"] is not None and r["label"] == "agent"]
+    if used:
+        kept = sum(1 for r in used if r["standin_same"] == r["decisions"])
+        print(f"\nagent episodes that used reported queue sizes: {len(used)}; every pick unchanged with the "
+              f"training average instead: {kept}.")
     return results
 
 
@@ -560,6 +605,10 @@ def main(argv=None):
     p.add_argument("--replay", nargs="+", metavar="LOG", default=None,
                    help="no AP: run the agent again over these logs, as logged and with any 'last heard' clock "
                         "fault corrected, and say whether its picks change")
+    p.add_argument("--standin-bsr", action="store_true",
+                   help="give the agent the training average for input 1 (queue size) even where stations "
+                        "report one, for A/B runs on one firmware; with --replay, also replay the logs that "
+                        "way and say whether the picks change")
     a = p.parse_args(argv)
 
     t_load = time.time()
@@ -584,7 +633,7 @@ def main(argv=None):
     if a.check_only:
         return
     if a.replay:
-        replay(agent, export, a.replay)
+        replay(agent, export, a.replay, standin=a.standin_bsr)
         return
     fixed: Optional[List[int]] = None
     if a.fixed:
@@ -674,6 +723,7 @@ def main(argv=None):
                               "base_clock_us": base["glob"]["clock_us"],
                               "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "driver_build": build,
                               "agent": {"run": src.get("run_name"), "model_sha256": src["model_sha256"]},
+                              "standin_bsr": bool(a.standin_bsr),
                               "energy_model": export.get("energy_model"), "traffic": export.get("traffic")}) + "\n")
         mode = ("LIVE run, fixed schedule " + str(tuple(fixed))) if fixed else ("LIVE run" if a.live else "dry run")
         print(f"{mode} on {a.host} (driver {build}): {warmup} warmup epochs, then {epochs} decisions, "
@@ -740,12 +790,14 @@ def main(argv=None):
                                       "inputs": real, "raw": raw[:len(slots) * F], "elapsed_ms": elapsed_ms,
                                       "clock_us": clock, "adopted": took_up}) + "\n")
                 print(f"\n=== after the last decision, {time.time() - t0:.0f} s after start ===", file=sys.stderr)
-                print("\n".join(table(real, raw, slots, [r["bsr"] is None for r in real])), file=sys.stderr)
+                print("\n".join(table(real, raw, slots, [r["bsr"] is None or a.standin_bsr for r in real],
+                                       a.standin_bsr)), file=sys.stderr)
                 print(held, file=sys.stderr)
                 break
-            neutral = [i * F for i, r in enumerate(real) if r["bsr"] is None]
+            standin = [r["bsr"] is None or a.standin_bsr for r in real]
+            neutral = [i * F for i, s in enumerate(standin) if s]
             z, net = agent.scale(raw, len(slots), neutral)
-            for j in neutral:  # show the queue size the network was given, not the 0 the AP had
+            for j in neutral:  # raw: the training average the network was given (inputs: what the AP had)
                 raw[j] = agent.fz_mean[0] + z[j] * agent.fz_den[0]
             if decision == 1:
                 agent.reset()
@@ -758,7 +810,7 @@ def main(argv=None):
             picks[tuple(agent_action)] = picks.get(tuple(agent_action), 0) + 1
 
             print(f"\n=== decision {decision} of {epochs}, {time.time() - t0:.0f} s after start ===", file=sys.stderr)
-            print("\n".join(table(real, raw, slots, [r["bsr"] is None for r in real])), file=sys.stderr)
+            print("\n".join(table(real, raw, slots, standin, a.standin_bsr)), file=sys.stderr)
             if a.live:
                 print(held, file=sys.stderr)
             if missing:
@@ -787,6 +839,7 @@ def main(argv=None):
             record = {"decision": decision, "seconds": round(time.time() - t0, 1), "wall_time": round(time.time(), 3),
                       "slots": [n for n, _ in slots], "inputs": real, "raw": raw[:len(slots) * F],
                       "net": net[:len(slots) * F], "logits": logits, "action": action, "agent_action": agent_action,
+                      "standin_bsr": bool(a.standin_bsr),
                       "mode": "fixed" if fixed else ("live" if a.live else "dry"),
                       "p_schedule": probs[0], "p_assignment": probs[1],
                       "would_set": [list(x) for x in lines], "applied": applied, "elapsed_ms": elapsed_ms,

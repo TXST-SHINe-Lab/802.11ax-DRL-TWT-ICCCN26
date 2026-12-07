@@ -174,7 +174,7 @@ EOF
 In a run, the runner prints `far outside training` for any input more than 5 sd from its training mean.
 
 **On the bench.** Flashing needs the station's USB on the bench host, and Ahmed's OK, as do live runs. From the hardware repo (`~/HaLow-TWT-hardware-implementation`):
-1. Get the image and the updated tools from the branch:
+1. Get the image and the updated tools from the branch, with no run going:
    ```sh
    git fetch origin ee7331-agent
    git show FETCH_HEAD:agent/firmware/cli_standalone_v4_bsr.bin > ~/probe/cli_standalone_v4_bsr.bin
@@ -190,7 +190,7 @@ In a run, the runner prints `far outside training` for any input more than 5 sd 
    ```
 3. Check that the AP sees its queue size:
    ```sh
-   python3 ~/probe/ap_probe.py --roster config/stations.conf --epoch 10 --epochs 3
+   python3 ~/probe/ap_probe.py --roster config/stations.conf --enable --epoch 10 --epochs 3
    ```
    sta5's `1 BSR_BE` should show multiples of 256 (1536 is one packet), and the other stations `unknown`. If sta5 shows `unknown` too, check first that its `4 RX MPDUs` grow, so that it is associated and sending, before blaming the firmware.
 4. A dry run shows what the agent would get and pick:
@@ -205,9 +205,12 @@ In a run, the runner prints `far outside training` for any input more than 5 sd 
    ./scripts/make_standalone.sh sta4 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
    ./scripts/demo.sh config 1
    ```
-6. The A/B block (above), its score, and what the reports changed in the agent's picks:
+6. The A/B block (above), 4 rounds of four episodes, about 2 hours 40 minutes:
    ```sh
    KINDS="agent agent-avg fixed cfg1" setsid nohup ~/probe/run_block.sh 4 > ~/probe/runs/block.log 2>&1 < /dev/null &
+   ```
+   When `~/probe/runs/block.log` ends with `=== done`, score it, and see what the reports changed in the agent's picks:
+   ```sh
    B=$(ls -d ~/probe/runs/block_*/ | tail -1)     # the newest block
    python3 ~/probe/score_runs.py "$B"*.jsonl
    python3 ~/probe/agent_runner.py --agent ~/probe/agent.json --replay "$B"agent_*.jsonl --standin-bsr

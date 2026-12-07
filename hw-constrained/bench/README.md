@@ -177,12 +177,12 @@ In a run, the runner prints `far outside training` for any input more than 5 sd 
 1. Get the image and the updated tools from the branch:
    ```sh
    git fetch origin ee7331-agent
-   git show origin/ee7331-agent:agent/firmware/cli_standalone_v4_bsr.bin > ~/probe/cli_standalone_v4_bsr.bin
+   git show FETCH_HEAD:agent/firmware/cli_standalone_v4_bsr.bin > ~/probe/cli_standalone_v4_bsr.bin
    sha256sum ~/probe/cli_standalone_v4_bsr.bin
-   for f in agent_runner.py score_runs.py run_block.sh; do git show origin/ee7331-agent:agent/bench/$f > ~/probe/$f; done
+   for f in agent_runner.py score_runs.py run_block.sh; do git show FETCH_HEAD:agent/bench/$f > ~/probe/$f; done
    chmod +x ~/probe/run_block.sh
    ```
-   The checksum must be `997f481645a6ed60f152f972483fddc5b942ed8b3fbc37e5578086a055708e68`.
+   `FETCH_HEAD` is the branch just fetched, however the clone tracks branches. The checksum must be `997f481645a6ed60f152f972483fddc5b942ed8b3fbc37e5578086a055708e68`.
 2. Flash one station first, the stream, at its training-average rate, then push the schedule:
    ```sh
    ./scripts/make_standalone.sh sta5 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 750

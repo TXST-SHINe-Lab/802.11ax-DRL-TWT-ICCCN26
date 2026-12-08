@@ -174,19 +174,19 @@ EOF
 ```
 In a run, the runner prints `far outside training` for any input more than 5 sd from its training mean.
 
-**On the bench.** Flashing needs Ahmed's OK, as do live runs, and the station's Micro-USB (ST-LINK) port plugged into the bench host: one board at a time, only while it is flashed. Nothing else here needs USB. From the hardware repo (`~/HaLow-TWT-hardware-implementation`):
+**On the bench.** The image in these steps, `cli_standalone_v4_bsr2_profiles.bin`, also holds the traffic profiles (below). Until a station's user button is pressed it sends exactly what the queue-size-only image `cli_standalone_v4_bsr2.bin` sends, so it serves both. Flashing needs Ahmed's OK, as do live runs, and the station's Micro-USB (ST-LINK) port plugged into the bench host: one board at a time, only while it is flashed. Nothing else here needs USB. From the hardware repo (`~/HaLow-TWT-hardware-implementation`):
 1. Get the image and the updated tools from the branch, with no run going:
    ```sh
    git fetch origin ee7331-agent
-   git show FETCH_HEAD:agent/firmware/cli_standalone_v4_bsr2.bin > ~/probe/cli_standalone_v4_bsr2.bin
-   sha256sum ~/probe/cli_standalone_v4_bsr2.bin
+   git show FETCH_HEAD:agent/firmware/cli_standalone_v4_bsr2_profiles.bin > ~/probe/cli_standalone_v4_bsr2_profiles.bin
+   sha256sum ~/probe/cli_standalone_v4_bsr2_profiles.bin
    for f in agent_runner.py score_runs.py run_block.sh; do git show FETCH_HEAD:agent/bench/$f > ~/probe/$f; done
    chmod +x ~/probe/run_block.sh
    ```
-   `FETCH_HEAD` is the branch just fetched, however the clone tracks branches. The checksum must be `c3540af1ed55760ef26a31db4f56cf78489babeb1fe19f88f2c97552628c0964`.
+   `FETCH_HEAD` is the branch just fetched, however the clone tracks branches. The checksum must be `c69bd63cc775a17f4e248d93ef6650ddd3a3b099df32b8543c0311cb36ce6f45`.
 2. Flash one station first, the stream, at its training-average rate, with only its USB plugged in:
    ```sh
-   ./scripts/make_standalone.sh sta5 ~/probe/cli_standalone_v4_bsr2.bin 192.168.1.1 30 750
+   ./scripts/make_standalone.sh sta5 ~/probe/cli_standalone_v4_bsr2_profiles.bin 192.168.1.1 30 750
    ```
    When it prints `READY: unplug USB and apply supply power`, move the board back to its power bank. That restarts it, so once it has rejoined (`ssh mmap iw dev wlan0 station dump | grep -c '^Station'` counts 5 again, with sta6 off), push the schedule:
    ```sh
@@ -203,10 +203,10 @@ In a run, the runner prints `far outside training` for any input more than 5 sd 
    ```
 5. Then the sensors at 51 kbit/s, the same way: plug one in, run its line, and at `READY` move it back to its power bank before plugging in the next.
    ```sh
-   ./scripts/make_standalone.sh sta1 ~/probe/cli_standalone_v4_bsr2.bin 192.168.1.1 30 51
-   ./scripts/make_standalone.sh sta2 ~/probe/cli_standalone_v4_bsr2.bin 192.168.1.1 30 51
-   ./scripts/make_standalone.sh sta3 ~/probe/cli_standalone_v4_bsr2.bin 192.168.1.1 30 51
-   ./scripts/make_standalone.sh sta4 ~/probe/cli_standalone_v4_bsr2.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta1 ~/probe/cli_standalone_v4_bsr2_profiles.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta2 ~/probe/cli_standalone_v4_bsr2_profiles.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta3 ~/probe/cli_standalone_v4_bsr2_profiles.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta4 ~/probe/cli_standalone_v4_bsr2_profiles.bin 192.168.1.1 30 51
    ```
    With all five back on their power banks and the station count at 5, push the schedule once:
    ```sh
@@ -225,3 +225,19 @@ In a run, the runner prints `far outside training` for any input more than 5 sd 
    The replay runs each agent episode again with the training average in place of the reports, and says in how many decisions the agent would have picked the same.
 
 To go back to the fleet's image, flash it the same way, one board on USB at a time: `./scripts/make_standalone.sh sta5 firmware-backup/cli_standalone_v4.bin 192.168.1.1 30 750` (the sensors with `51`), each back on its power bank at `READY`, then `./scripts/demo.sh config 1`.
+
+### Traffic profiles (the user button)
+
+The same image lets each station cycle through four offered loads, all inside what the agent saw in training, so a run can test the agent on changing traffic:
+
+| | profile 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| each sensor | 26 | 43 | 60 | 77 kbit/s |
+| the stream, sta5 | 500 | 667 | 833 | 1000 kbit/s |
+
+- **Start:** press each station's user button: the one in the box marked BUTTON, not STM RESET. Profile 1 starts at once, and every 150 s the next one: 1, 2, 3, 4, 1, … The three status LEDs flash together N times when profile N starts.
+- **Stop:** press again. The station goes back to 51 or 750 kbit/s, and the status LEDs light together once, for a second.
+- **Timing:** each station counts from its own press, so press the five within a few seconds of each other. A cycle is 10 minutes, about one episode, so each episode of a block sees all four profiles for about the same time.
+- **A reset or power cycle ends a station's cycle;** press its button again.
+
+For a block on changing traffic, press the five buttons, then start the block as in step 6. The firmware's details are in `agent/firmware/README.md`.

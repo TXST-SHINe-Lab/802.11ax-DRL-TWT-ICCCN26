@@ -151,10 +151,11 @@ This re-provisions the station without flashing it, resets it, and checks that i
 
 ### Queue size from the stations (input 1)
 
-In ns-3 every station put its queue size in the QoS Control field of each data frame it sent (`QosFrameExchangeManager::SetQueueSize`), and the AP read it. The stations' stock firmware leaves that field empty. The station firmware patch `agent/firmware/0004-STA-report-buffered-traffic-in-the-QoS-Control-Queue.patch`, in the lab's hardware repository, fills it when the firmware is built with `make BSR=1`:
-- **What it counts:** the frame being sent, the frames still in the station's TX queue, and the frames its driver holds (queued for the chip, or in the chip with no TX status yet), each as the MPDU it is on air. ns-3 counts the same: every MPDU still queued, the one being sent included.
+In ns-3 every station put its queue size in the QoS Control field of each data frame it sent (`QosFrameExchangeManager::SetQueueSize`), and the AP read it. The stations' stock firmware leaves that field empty. The station firmware patch `agent/firmware/0004-STA-report-queue-size.patch`, in the lab's hardware repository, fills it when the firmware is built with `make BSR=1`:
+- **What it counts:** the frame being sent and the frames still in the station's TX queue, which go after it, each as the MPDU it is on air. ns-3 fills the field as the frame goes on air, once the frames ahead of it have been sent, and counts that frame and every frame still queued behind it. The station fills it earlier, as it hands the frame to its radio, so it leaves out the frames the radio already holds: those go first.
 - **Units:** as in ns-3, ceil(min(bytes, 64,769) / 256), so 254 means more than 64,768 bytes. One 1,460-byte iperf packet is a 1,526-byte MPDU: 6 units. A training sensor's 200-byte packet was 2 units, so the same backlog in packets reads about three times higher on the bench.
-- **When it is measured:** as the station builds each frame, which is when the frame leaves the station's host processor for the radio. When the chip pauses the host's traffic for a TWT sleep, iperf waits in the network stack, so its backlog reaches the queue when the next window opens. In ns-3 the application kept queueing during the sleep.
+- **When it is measured:** as the station builds each frame, which is when the frame leaves the station's host processor for the radio. Frames that arrive between then and the frame going on air are missed; ns-3 counts them. When the chip pauses the host's traffic for a TWT sleep, iperf waits in the network stack, so its backlog reaches the queue when the next window opens. In ns-3 the application kept queueing during the sleep.
+- **The first version** also counted the frames the radio already held. On 2026-12-07 sta5, sending in bursts, then reported 24–54 units against a training average of about 9, because every frame of a burst counted the whole burst. That image, `cli_standalone_v4_bsr.bin` (sha256 `997f4816…`), ran only the first episode of `block_20261207_175322`.
 - **Without `BSR=1`** the patched source builds the same image as before, apart from its build time.
 
 The AP's probe already reads the field. `ap_probe.py` shows it in its `1 BSR_BE` column, in bytes. The runner gives it to the agent in 256-byte units wherever a station reports one, and its table shows it in the `queue` column, with a `+` where the agent got the training average instead. Each decision's log keeps what every station reported, also with `--standin-bsr`.
@@ -177,15 +178,15 @@ In a run, the runner prints `far outside training` for any input more than 5 sd 
 1. Get the image and the updated tools from the branch, with no run going:
    ```sh
    git fetch origin ee7331-agent
-   git show FETCH_HEAD:agent/firmware/cli_standalone_v4_bsr.bin > ~/probe/cli_standalone_v4_bsr.bin
-   sha256sum ~/probe/cli_standalone_v4_bsr.bin
+   git show FETCH_HEAD:agent/firmware/cli_standalone_v4_bsr2.bin > ~/probe/cli_standalone_v4_bsr2.bin
+   sha256sum ~/probe/cli_standalone_v4_bsr2.bin
    for f in agent_runner.py score_runs.py run_block.sh; do git show FETCH_HEAD:agent/bench/$f > ~/probe/$f; done
    chmod +x ~/probe/run_block.sh
    ```
-   `FETCH_HEAD` is the branch just fetched, however the clone tracks branches. The checksum must be `997f481645a6ed60f152f972483fddc5b942ed8b3fbc37e5578086a055708e68`.
+   `FETCH_HEAD` is the branch just fetched, however the clone tracks branches. The checksum must be `c3540af1ed55760ef26a31db4f56cf78489babeb1fe19f88f2c97552628c0964`.
 2. Flash one station first, the stream, at its training-average rate, with only its USB plugged in:
    ```sh
-   ./scripts/make_standalone.sh sta5 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 750
+   ./scripts/make_standalone.sh sta5 ~/probe/cli_standalone_v4_bsr2.bin 192.168.1.1 30 750
    ```
    When it prints `READY: unplug USB and apply supply power`, move the board back to its power bank. That restarts it, so once it has rejoined (`ssh mmap iw dev wlan0 station dump | grep -c '^Station'` counts 5 again, with sta6 off), push the schedule:
    ```sh
@@ -202,10 +203,10 @@ In a run, the runner prints `far outside training` for any input more than 5 sd 
    ```
 5. Then the sensors at 51 kbit/s, the same way: plug one in, run its line, and at `READY` move it back to its power bank before plugging in the next.
    ```sh
-   ./scripts/make_standalone.sh sta1 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
-   ./scripts/make_standalone.sh sta2 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
-   ./scripts/make_standalone.sh sta3 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
-   ./scripts/make_standalone.sh sta4 ~/probe/cli_standalone_v4_bsr.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta1 ~/probe/cli_standalone_v4_bsr2.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta2 ~/probe/cli_standalone_v4_bsr2.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta3 ~/probe/cli_standalone_v4_bsr2.bin 192.168.1.1 30 51
+   ./scripts/make_standalone.sh sta4 ~/probe/cli_standalone_v4_bsr2.bin 192.168.1.1 30 51
    ```
    With all five back on their power banks and the station count at 5, push the schedule once:
    ```sh

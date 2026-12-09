@@ -14,6 +14,9 @@
 #   cfg1       a dry run on cfg1: nothing is sent to the AP
 #   agent-avg  only when asked for: the agent, live, with the training average for its queue-size
 #              input even where stations report one (--standin-bsr): the A/B for that input
+#   fixed-S-A  only when asked for: the fixed schedule (S,A), live (agent_runner.py --fixed S,A),
+#              e.g. fixed-9-14 for (9,14); for traffic other than the training mix, where ns-3's
+#              best fixed schedule need not be the best
 # Every live episode puts cfg1 back when it ends, also when it is stopped.
 #
 # KINDS picks the episodes and their order, e.g. with stations that report their queue size:
@@ -31,7 +34,9 @@ case "$rounds" in ''|*[!0-9]*|0) echo "usage: $0 ROUNDS   (each round is one epi
 read -r -a kinds <<< "${KINDS:-agent fixed cfg1}"
 [ "${#kinds[@]}" -ge 1 ] || { echo "KINDS is empty" >&2; exit 2; }
 for k in "${kinds[@]}"; do
-  case "$k" in agent|agent-avg|fixed|cfg1) ;; *) echo "unknown kind in KINDS: $k (agent, agent-avg, fixed, cfg1)" >&2; exit 2 ;; esac
+  case "$k" in agent|agent-avg|fixed|cfg1) ;;
+    *) [[ $k =~ ^fixed-[0-9]+-[0-9]+$ ]] || { echo "unknown kind in KINDS: $k (agent, agent-avg, fixed, fixed-S-A, cfg1)" >&2; exit 2; } ;;
+  esac
 done
 HERE=$(cd "$(dirname "$0")" && pwd)
 PROBE=${PROBE:-$HOME/probe}
@@ -83,6 +88,7 @@ episode() {  # kind round
     agent)     args=(--live --yes) ;;
     agent-avg) args=(--live --yes --standin-bsr) ;;
     fixed)     args=(--fixed best --yes) ;;
+    fixed-*)   local sa=${kind#fixed-}; args=(--fixed "${sa/-/,}" --yes) ;;
     cfg1)      args=() ;;
   esac
   echo "=== round $i of $rounds: $kind, $(date)"

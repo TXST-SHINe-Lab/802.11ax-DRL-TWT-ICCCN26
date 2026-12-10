@@ -10,6 +10,11 @@ the phase of the 600 s cycle whose video station(s) sent the most: phase 0 has s
 For each episode kind (agent, fixed, fixed-9-14, cfg1, ...) and phase it prints the packets
 delivered as a share of those offered, per class, the retries per second, and the agent's
 picks (applied in agent episodes, only logged in the others).
+
+It ends with a check on the stations' own traffic. A sensor's load is light and steady (96-103%
+of it arrived in the agent's episodes on 2026-12-09 afternoon), so when the sensors fall short
+under every arm, the stations sent less than their classes say, and the arms are being compared
+on less traffic than intended (agent/bench/README.md, "If every class falls short").
 """
 import collections
 import glob
@@ -23,6 +28,7 @@ OFFER = {"sensor": 51000 / 1600, "camera": 400000 / 11680, "voice": 64000 / 1280
 ORDER = ["sensor", "camera", "voice", "video"]
 START = {"sta1": 0, "sta2": 1, "sta3": 2, "sta4": 3, "sta5": 0}
 MARGIN = 6.0  # packets/s the video station(s) must lead every other station by
+SENSOR_FLOOR = 0.94  # the sensors' share of their offer below which the traffic itself fell short
 
 
 def classes(phase):
@@ -79,6 +85,16 @@ def main(block_dir):
         pct = "  ".join(f"{c} {100 * o['deliv'][c] / o['n'] / offered[c]:3.0f}%" for c in ORDER)
         print(f"{arm:<10} phase {ph}  {o['n']:3d} intervals  {tot_d:6.1f} of {tot_o:6.1f} pkt/s "
               f"({100 * tot_d / tot_o:3.0f}%)  {pct}  retries {o['retries'] / o['n']:5.1f}/s  agent picks {picks}")
+    sensors = collections.defaultdict(lambda: [0.0, 0.0])  # per kind: delivered, offered
+    for (arm, ph), o in out.items():
+        if ph != "mixed":
+            sensors[arm][0] += o["deliv"]["sensor"]
+            sensors[arm][1] += o["n"] * OFFER["sensor"] * list(classes(ph).values()).count("sensor")
+    share = {arm: d / off for arm, (d, off) in sensors.items() if off}
+    if share and max(share.values()) < SENSOR_FLOOR:
+        print("\ncheck: the sensors got " + ", ".join(f"{100 * v:.0f}% ({a})" for a, v in sorted(share.items()))
+              + " of their offer. Short under every arm, so the stations sent less than their classes"
+              " say: see agent/bench/README.md, 'If every class falls short'.")
 
 
 if __name__ == "__main__":

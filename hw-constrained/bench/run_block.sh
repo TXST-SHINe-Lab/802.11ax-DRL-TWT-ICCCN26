@@ -19,11 +19,13 @@
 #              best fixed schedule need not be the best
 # Every live episode puts cfg1 back when it ends, also when it is stopped.
 #
-# Before every episode it checks that the AP runs one iperf server, and if not, restarts it
-# through its service (/etc/init.d/twt-iperf, the only way: it ignores SIGTERM). The server
-# answers the last packet of each station's 30 s transfer; without it each station waits 4 s
-# for that answer every time, and every arm runs on about 84% of its traffic. On 2026-12-09 it
-# died between two blocks and a whole block ran that way (README, "If every class falls short").
+# Before and after every episode it checks that the AP runs one iperf server, and if not,
+# restarts it through its service (/etc/init.d/twt-iperf, the only way: it ignores SIGTERM). The
+# server answers the last packet of each station's 30 s transfer; without it each station waits
+# 4 s for that answer every time, and every arm runs on about 84% of its traffic. On 2026-12-09
+# it died, unprompted, as a block started, and the whole block ran that way (README, "If every
+# class falls short"). An episode that ends without the server is named in the log: its stations
+# sent less, so score it apart or run it again.
 #
 # KINDS picks the episodes and their order, e.g. with stations that report their queue size:
 #   KINDS="agent agent-avg fixed cfg1" ~/probe/run_block.sh 4      (four per round)
@@ -89,14 +91,15 @@ stop() {
 trap stop TERM INT HUP
 
 # One iperf server on the AP, counted by /proc/<pid>/comm as its service script does (README).
-iperf_server() {
+iperf_server() {  # [the episode's log, when checking after it]
   local n
   n=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$AP" \
         'n=0; for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = iperf ] && n=$((n + 1)); done; echo $n' 2>/dev/null)
   case "$n" in
     1) ;;
     ''|*[!0-9]*) echo "=== could not reach $AP to check its iperf server, $(date)" ;;
-    *) echo "=== $n iperf servers on $AP, not 1: restarting it (/etc/init.d/twt-iperf restart), $(date)"
+    *) [ -n "${1:-}" ] && echo "=== $(basename "$1") ended with $n iperf servers on $AP, not 1: its stations may have sent less. Score it apart, or run it again."
+       echo "=== $n iperf servers on $AP, not 1: restarting it (/etc/init.d/twt-iperf restart), $(date)"
        ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$AP" /etc/init.d/twt-iperf restart ;;
   esac
 }
@@ -125,6 +128,7 @@ episode() {  # kind round
     sleep "$PAUSE"
   fi
   child=""
+  iperf_server "$out/${kind}_$i.jsonl"
 }
 
 n=${#kinds[@]}

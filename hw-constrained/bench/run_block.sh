@@ -19,6 +19,12 @@
 #              best fixed schedule need not be the best
 # Every live episode puts cfg1 back when it ends, also when it is stopped.
 #
+# Before every episode it checks that the AP runs one iperf server, and if not, restarts it
+# through its service (/etc/init.d/twt-iperf, the only way: it ignores SIGTERM). The server
+# answers the last packet of each station's 30 s transfer; without it each station waits 4 s
+# for that answer every time, and every arm runs on about 84% of its traffic. On 2026-12-09 it
+# died between two blocks and a whole block ran that way (README, "If every class falls short").
+#
 # KINDS picks the episodes and their order, e.g. with stations that report their queue size:
 #   KINDS="agent agent-avg fixed cfg1" ~/probe/run_block.sh 4      (four per round)
 #
@@ -46,6 +52,7 @@ RUNNER=${RUNNER:-$HERE/agent_runner.py}
 SCORE=$(dirname "$RUNNER")/score_runs.py
 PYTHON=${PYTHON:-python3}
 PAUSE=${PAUSE:-60}
+AP=${AP:-mmap}
 
 for f in "$RUNNER" "$PROBE/agent.json"; do
   [ -f "$f" ] || { echo "STOP: no $f" >&2; exit 1; }
@@ -81,6 +88,19 @@ stop() {
 }
 trap stop TERM INT HUP
 
+# One iperf server on the AP, counted by /proc/<pid>/comm as its service script does (README).
+iperf_server() {
+  local n
+  n=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$AP" \
+        'n=0; for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = iperf ] && n=$((n + 1)); done; echo $n' 2>/dev/null)
+  case "$n" in
+    1) ;;
+    ''|*[!0-9]*) echo "=== could not reach $AP to check its iperf server, $(date)" ;;
+    *) echo "=== $n iperf servers on $AP, not 1: restarting it (/etc/init.d/twt-iperf restart), $(date)"
+       ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$AP" /etc/init.d/twt-iperf restart ;;
+  esac
+}
+
 fails=0
 episode() {  # kind round
   local kind=$1 i=$2 args=()
@@ -91,6 +111,7 @@ episode() {  # kind round
     fixed-*)   local sa=${kind#fixed-}; args=(--fixed "${sa/-/,}" --yes) ;;
     cfg1)      args=() ;;
   esac
+  iperf_server
   echo "=== round $i of $rounds: $kind, $(date)"
   "$PYTHON" "$RUNNER" --agent "$PROBE/agent.json" --roster config/stations.conf --enable \
     ${args[@]+"${args[@]}"} --log "$out/${kind}_$i.jsonl" &

@@ -1,15 +1,6 @@
 \begin{abstract}
 \todo{Abstract, 150--250 words: the problem, what was built, how it was evaluated, the numbers, the lesson.}
-% Material (all measured on the bench, 2026-12-10; see the tables):
-%  - A DRL (LSTM-PPO) TWT scheduler trained in ns-3 [ICCCN'26] run on a real IEEE 802.11ah bench:
-%    one MM6108 AP and five EKH05 stations, schedules pushed by the AP mid-session.
-%  - The AP measures everything the agent saw in ns-3 (air time, frames, retries, last heard,
-%    the stations' queue size from the QoS Control field) with an in-driver probe.
-%  - Ten configurations, three predicted tiers: delivery 69.0--98.1%, 0.774--2.407 mJ/packet.
-%  - Best energy (9,14): 0.774 mJ/packet at 91.5% delivered; the long windows deliver ~98% at 2.1--2.4 mJ/packet.
-%  - The agent, restricted to the ten, only picks (9,16) then (9,14), switching at a fixed point of the episode.
-%  - Deciding every 10 beacon intervals (1.024 s) is feasible on the bench (read 27 ms, agent 71 ms),
-%    but a schedule change takes 1.8 s at the AP, and the policy does not react faster.
+In this Paper we try to find the how DRL agent is going to behave when it is deployed in the halow hardware and how the hardware limit interms of window length capped to 65.28ms and few observations which AP couldn't percieve in real life and how these affect the actions the agent would take. The Main goal of this paper is to analyze how the DRL based TWT Scheduler behave with the change in the traffic types and whether it could able to optimize the energy consumption when the agent is deployed in the real halow hardware 
 \end{abstract}
 
 \begin{IEEEkeywords}

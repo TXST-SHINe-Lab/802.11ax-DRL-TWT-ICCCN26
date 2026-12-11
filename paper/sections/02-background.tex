@@ -5,12 +5,12 @@
 In 802.11 ah, We used the RAW based windows to schedule thesers and group users in the same slot based on the traffic type and the number of slots and slot duration is dynamic, and we tried to group users based on the traffic type as high throughput data station will starve low throughput station if we group the user in the same slot. Inorder to find the balance between fairness and efficiency we group the stations of similar traffic type in the same slot and the combining the slot duration of the groups will be less than the beacon interval.So that we leave some time for the legacy stations to perform CSMA .
 TWT is the extension of the RAW and it is agreement which staions and AP Coordinate after the stations assosiate with the AP. 
 \subsection{TWT Parameters}
-\TWT Schedule dictates Offset from the beacon interval, wake duration and interval. It Groups users based on the traffic type. 
+TWT Schedule dictates Offset from the beacon interval, wake duration and interval. It Groups users based on the traffic type. 
 
 
 \subsection{Simulation-to-hardware gap}
-\There is no DRL based agent deployed in the Halow hardware.
-\In the literature it is mentioned the agent is trained and evaluated in NS-3.
-\Their is no work mentioning the challenges when the agent is been deployed and how the agent behave towards the unseen traffic conditions.
-\This is the sim to real problem which we try to address in this paper.
+There is no DRL based agent deployed in the Halow hardware.
+In the literature it is mentioned the agent is trained and evaluated in NS-3.
+Their is no work mentioning the challenges when the agent is been deployed and how the agent behave towards the unseen traffic conditions.
+This is the sim to real problem which we try to address in this paper.
 }

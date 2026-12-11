@@ -1,0 +1,17 @@
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Lessons from simulation to hardware}
+\todo{What it took to give the agent its ns-3 inputs on real hardware, and what still differs.}
+% Candidates: retries as a stand-in for errors; queue size absent without firmware changes; stock
+% firmware does not queue while asleep; probe clock vs wall clock at short epochs; air time per frame
+% differs from training (inputs 2 and 10 often beyond +-5 after scaling).
+
+\subsection{The decision epoch}
+\todo{The policy follows its episode clock more than the traffic; what retraining at 10 BI would need.}
+% Retraining: ns-3 rebuilt with TWT_UPDATE_INTERVAL_BI = 10 (apply_hw_patch.py --epoch-s 1.024),
+% episodes long enough to see several class changes, and the random class lengths as training traffic.
+% Cost on the bench: 1.8 s per schedule change; writing stations in parallel is untested.
+
+\subsection{Limitations}
+\todo{One episode per configuration; one bench; energy estimated, not measured; sta4 not cycling in the 10 BI run; random class lengths not yet run.}

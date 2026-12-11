@@ -1,0 +1,90 @@
+\section{The Testbed}
+\label{sec:testbed}
+
+\todo{Overview paragraph and Fig.~\ref{fig:testbed}.}
+
+\begin{figure}[t]
+\centering
+\figplaceholder{bench diagram: host (Raspberry Pi), AP (EKH01), sniffer (EKH01), five EKH05 stations; the
+schedule path (agent $\rightarrow$ AP driver $\rightarrow$ TWT update to each station) and the observation path
+(frames $\rightarrow$ in-driver probe $\rightarrow$ agent)}
+\caption{\todo{caption}}
+\label{fig:testbed}
+\end{figure}
+
+\subsection{Hardware and radio}
+\todo{Describe the bench.}
+% Facts (CLAUDE.md, config/stations.conf):
+%  - AP and sniffer: Morse Micro EKH01 (Raspberry Pi 4 + MM6108), OpenWrt 2.8.5 built from source with our driver patch.
+%  - Stations: five Morse Micro EKH05 boards (STM32 + MM6108), MM-IoT-SDK 2.13.1 CLI application, standalone
+%    (power bank, no host), traffic generated on the station (iperf UDP to the AP).
+%  - Radio: 908 MHz, 8 MHz channel, 2 MHz primary, open BSS; beacon interval 100 TU (102.4 ms).
+%  - The sniffer confirms on air what the AP reports (TWT service periods, frames).
+
+\subsection{AP-driven TWT schedules}
+\todo{How the AP changes a station's agreement mid-session and how a station adopts it.}
+% Facts: the AP driver takes "MAC wake interval duration" per station (debugfs twt_ap_update) and sends a TWT
+% update to the station; station firmware patch 0001 handles the AP's mid-session TWT SUGGEST frame, and
+% TWT_ADOPT=1 makes the station adopt the interval and duration (not only the wake time); checked in each
+% image's machine code (verify_sta_adopt.sh). The AP's agreement table is read back every epoch.
+% Measured: a change for five stations takes 1.81 s at the AP (median of 60 changes, Table~\ref{tab:live10bi}).
+
+\subsection{Observation probe in the AP driver}
+\todo{What the probe records per station and how it maps to the agent's inputs (Table~\ref{tab:features}).}
+% Facts: per station: frames received, S1G air time of every PPDU, retries the AP saw (stand-in for errors:
+% the chip hands over no damaged frames), last-heard time, data and null QoS frames, the last Queue Size
+% reported. One ssh read per epoch: 27 ms median.
+
+\subsection{Station firmware}
+\todo{The firmware changes and why each was needed (Table~\ref{tab:patches}).}
+
+\begin{table}[t]
+\centering
+\caption{Station firmware changes, each behind its own build switch.}
+\label{tab:patches}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lp{0.62\columnwidth}@{}}
+\toprule
+Switch & What it does \\
+\midrule
+\texttt{TWT\_ADOPT} & adopt the AP's wake interval and duration from its mid-session update \\
+\texttt{BSR} & put the backlog in the Queue Size subfield of every QoS Data frame, in ns-3's 256-byte units \\
+\texttt{QUEUE} & while the radio sleeps, queue traffic instead of holding the sender (40 TX buffers: at most 39 frames, 59{,}648\,B, 233 units) \\
+\texttt{PROFILES}, \texttt{CLASSES} & on a button press, cycle the four device classes (Table~\ref{tab:classes}), 150\,s each \\
+\texttt{RANDOM} & each class lasts a random $n\times5$\,s, $n\in\{1,\dots,24\}$, per-station sequence seeded by the MAC \\
+\texttt{PROFILE\_LEDS} & the status LEDs show the class in force \\
+\bottomrule
+\end{tabular}
+\end{table}
+\note{RANDOM and PROFILE\_LEDS (patch 0008) are built but not yet flashed: no result in this draft uses them.}
+
+\subsection{Traffic}
+\todo{The device classes and how they are scaled to HaLow (Table~\ref{tab:classes}).}
+
+\begin{table}[t]
+\centering
+\caption{Device classes: ICCCN'26 traffic mix and its scaled version on the bench.}
+\label{tab:classes}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lp{0.43\columnwidth}p{0.33\columnwidth}@{}}
+\toprule
+Class & In \cite{maksud2026icccn} & On the bench \\
+\midrule
+Sensor & 256\,kb/s bursts (20\,ms per 100\,ms), 200\,B & 51\,kb/s steady, 200\,B \\
+Camera & 2\,Mb/s steady, 1500\,B & 400\,kb/s steady, 1460\,B \\
+Voice  & 64\,kb/s, 160\,B, on 2\,s / off 3\,s & the same \\
+Video  & 5\,Mb/s, 1400\,B, on 5\,s / off 1\,s & 1\,Mb/s, otherwise the same \\
+\bottomrule
+\end{tabular}
+\end{table}
+% Notes: iperf paces in 200 ms blocks, so the sensor sends its bursts' average; stations start staggered by
+% MAC (sta1 sensor, sta2 camera, sta3 voice, sta4 video, sta5 sensor) so the five are on four classes at once.
+% Offered load on average 1.34--2.14 Mb/s depending on the phase of the cycle.
+
+\subsection{Energy}
+\todo{How energy per packet is estimated.}
+% The exported energy model: idle 50 mA, CCA busy 50 mA, RX 66 mA, TX 232 mA, sleep 0.12 mA, at 3.0 V
+% (agent.json "energy_model"); state times from the duty cycle and the AP's air-time counts (score_runs.py).
+% \todo: say plainly that it is an estimate, not a current measurement; cite the source of the currents.

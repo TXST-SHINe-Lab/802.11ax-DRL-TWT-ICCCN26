@@ -1,0 +1,24 @@
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Configuration sweep}
+\todo{The ten configurations, one live episode each, and how they were run.}
+% Facts: block_20261210_152015, 2026-12-10 15:20--16:54; one 20-decision episode (24.99 s epochs) per
+% configuration, the configuration fixed on the AP for the whole episode, the agent running alongside and
+% its (restricted) picks logged; cfg1 put back after every episode. Stations cycling the device classes
+% (150 s each). The AP's probe and every Queue Size report were also recorded at 3 ms polling.
+
+\subsection{Metrics}
+\todo{Define every metric used in Section~\ref{sec:results}.}
+% - Delivered (%): packets the AP received / packets offered by the classes in force.
+% - Energy per packet (mJ): estimated (Section~\ref{sec:testbed}), per delivered packet.
+% - Channel use: air time of all stations / time.
+% - Window use: air time in the busiest window / (number of beacon intervals x window length).
+% - BSR (%): Queue Size / 59,648 B (the 39-frame cap). Small-frame classes are full at ~17%.
+% - Not drained: share of service periods whose last report still showed more than one packet queued.
+
+\subsection{Decisions every 10 beacon intervals}
+\todo{The live run with a 1.024\,s epoch.}
+% Facts: live_bi10_20261210_180444, 600 decisions, restricted to the ten, a fresh episode every 20
+% decisions, cfg1 back at the end. Caveat: sta4 had stopped cycling at 17:35 and sent a steady
+% 51 kb/s (4.3 frames/s) during the run; the other four cycled.

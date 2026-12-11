@@ -1,0 +1,51 @@
+\section{Results}
+\label{sec:results}
+
+\subsection{Delivery and energy across the ten configurations}
+\todo{Read Table~\ref{tab:sweep}: what the tiers predicted and what happened.}
+% Observations to check and phrase:
+%  - The 15 ms windows (schedule 9) give the lowest energy (0.774--0.930 mJ/packet) but deliver 69.0--91.5%.
+%  - (9,14) is the best energy (0.774 mJ/packet) at 91.5% delivered; (9,1), the same window with another
+%    assignment, delivers 69.0%: the assignment matters as much as the window.
+%  - The 60 ms windows deliver ~98% at 2.1--2.4 mJ/packet; (16,5) and (8,14) deliver ~97% at 0.94--1.11.
+%  - Predicted tiers vs measured: (2,0) and (10,13) were "worst" on energy, not on delivery.
+\input{tables/sweep_configs}
+
+\begin{figure}[t]
+\centering
+\figplaceholder{delivered (\%) vs energy per packet (mJ) for the ten configurations, marker by window length}
+\caption{\todo{caption}}
+\label{fig:tradeoff}
+\end{figure}
+
+\subsection{Buffer build-up versus window utilization}
+\todo{Does the queue build up when the windows are full, and would the agent see it?}
+% Measured (190 decision intervals of the sweep, Pearson r):
+%  - window use vs share of service periods not drained: r = 0.868
+%  - channel use vs peak buffer fill: r = 0.683
+%  - window use vs peak buffer fill: r = 0.325
+%  - window use vs the queue size the agent receives: r = 0.403
+% The peak report per window is set by the traffic generator (iperf's 200 ms blocks: video ~17 packets,
+% 44.6%; camera 7 packets, 18%), whatever the schedule; what the schedule changes is whether the window
+% drains (left behind: 15 ms windows 10--12% for video, 60 ms <= 0.4%).
+\begin{figure}[t]
+\centering
+\figplaceholder{per station over time: the schedule's windows, the class in force, the peak and the
+left-behind queue per service period (the dashboard's timeline)}
+\caption{\todo{caption}}
+\label{fig:timeline}
+\end{figure}
+
+\subsection{What the agent picks}
+\todo{Table~\ref{tab:picks}: the restricted agent picks only $(9,16)$ and $(9,14)$, switching at a fixed point of the episode.}
+% Replacing the queue-size input (training average, x0.25, x4, one packet, 32 packets) changes at most
+% 3 of 20 picks per episode.
+\input{tables/agent_picks}
+
+\subsection{Deciding every 10 beacon intervals}
+\todo{Table~\ref{tab:live10bi}: feasible on the bench, but the policy does not use the extra decisions.}
+% - Each 20-decision episode: (9,16) first, one switch to (9,14) at decision 7--14, back at the next
+%   episode: 60 changes in 600 decisions, all of them the episode pattern.
+% - The AP held every commanded schedule at the next read (599/599).
+% - A change takes 1.8 s at the AP, so the epoch after a change started up to 0.97 s late.
+\input{tables/live_10bi}

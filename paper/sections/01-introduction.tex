@@ -1,0 +1,27 @@
+\section{Introduction}
+\label{sec:intro}
+
+\todo{Motivation: battery-powered IoT stations, why TWT, why scheduling it is hard (cite the NP-hardness argument in \cite{maksud2026icccn}).}
+
+\todo{The gap: DRL TWT schedulers are trained and evaluated in simulation; what happens on real radios, real firmware and a real AP?}
+% Points that came up on the bench and are worth stating as challenges:
+%  - the AP must change a station's agreement mid-session (TWT SUGGEST/update), and stations must adopt
+%    the interval and duration, not only the wake time (TWT_ADOPT);
+%  - the agent's inputs must be measured at the AP, as ns-3 measured them;
+%  - hardware limits: service periods up to 65.28 ms, in 256 us steps;
+%  - stations do not report their buffers unless the firmware puts the Queue Size subfield in QoS Data frames;
+%  - stock firmware holds the sender while the radio sleeps, so nothing queues and the buffer signal is empty.
+
+\todo{Contributions (3--5 bullets).}
+% Candidates (pick the ones the paper is about):
+%  1. A HaLow TWT testbed in which the AP drives every station's schedule mid-session, with an in-driver
+%     probe that gives the agent its ns-3 observation from real frames.
+%  2. Station firmware that reports its queue (QoS Queue Size, ns-3's 256-byte units), queues while asleep,
+%     and generates the ICCCN'26 device classes (sensor, camera, voice, video) on a button press,
+%     with random n x 5 s class lengths (patch 0008).
+%  3. The hardware-constrained agent (LSTM-PPO, 20 schedules x 19 assignments) run live on the bench,
+%     with a 10-configuration sweep: delivery, energy, buffer build-up versus window utilization.
+%  4. A study of the decision epoch: 244 beacon intervals (training) versus 10, its cost on the bench,
+%     and what the policy does with it.
+
+\todo{Paper outline, one sentence per section.}

@@ -1,0 +1,49 @@
+\section{The Hardware-Constrained Agent}
+\label{sec:agent}
+
+\todo{From the ICCCN'26 agent to one that respects the bench's limits: what changed in ns-3 and in training.}
+% Facts (hw-constrained/, agent.json):
+%  - Action: MultiDiscrete [20 schedules, 19 station-to-window assignments]; schedules with a window over
+%    65.28 ms are masked; windows in 256 us steps.
+%  - Policy: LSTM-PPO \cite{schulman2017ppo,hochreiter1997lstm} (Stable-Baselines3 \cite{raffin2021sb3}), trained in ns-3 \cite{riley2010ns3}
+%    via ns3-ai \cite{yin2020ns3ai} with 5 stations (4 sensors at 51 kb/s, 1 stream at 750 kb/s), up to 16 station slots.
+%  - Epoch: 24.9856 s = 244 beacon intervals (TWT_UPDATE_INTERVAL_BI); 20 decisions per episode after
+%    2 warmup epochs on schedule (2,0).
+%  - Inputs: 13 per station (Table~\ref{tab:features}), z-scored with training statistics, clipped.
+%  - The runner replays 20 stored reference steps and refuses to act unless it reproduces the trained
+%    policy's actions (20/20, largest logit difference 1e-6).
+
+\begin{table}[t]
+\centering
+\caption{The agent's 13 inputs per station and where the bench measures them.}
+\label{tab:features}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}rll@{}}
+\toprule
+\# & Input & On the bench \\
+\midrule
+1 & queue size & last Queue Size reported (256\,B units) \\
+2 & air time & S1G duration of every PPDU received \\
+3 & errors & retries seen by the AP (stand-in) \\
+4 & frames received & every frame received \\
+5 & last heard & time of the last frame, episode clock \\
+6--7 & awake / asleep (cum.) & from the TWT agreements \\
+8 & duty & window / interval \\
+9 & QoS packets & data + null frames \\
+10 & $\Delta$ air time & over the last epoch \\
+11--12 & $\Delta$ awake / asleep & over the last epoch \\
+13 & $\Delta$ QoS packets & over the last epoch \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Restricting the action space}
+\todo{Why ten configurations, how they were chosen (predicted best / medium / worst), and how the restricted pick is made.}
+% The restricted pick: the allowed (S,A) with the largest log p(S) + log p(A) (the two heads are independent).
+
+\subsection{Shorter decision epochs}
+\todo{Running the agent every N beacon intervals: what has to change.}
+% With epochs under 5 s the runner: scales every count to the training epoch (cumulative counts by
+% T_train/T_epoch = 24.4 at 10 BI; per-epoch counts by T_train over that epoch's measured wall-clock length,
+% because the probe's frame clock wandered 991--1,285 ms per 1.024 s epoch); starts a fresh episode
+% (LSTM reset, counts from two epochs back) every 20 decisions; writes a schedule only when it changes.

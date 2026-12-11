@@ -1,0 +1,16 @@
+# LaTeX build output
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.toc
+main.pdf
+paper.zip
+# editors
+.vscode/
+*.swp
+.DS_Store

@@ -1,0 +1,17 @@
+\section{Background and Related Work}
+\label{sec:background}
+
+\subsection{Target Wake Time in 802.11ah and 802.11ax}
+\todo{TWT agreements: wake time, wake interval, service period (wake duration); individual vs broadcast; who proposes and who accepts \cite{ieee80211ah,ieee80211ax}.}
+% On this bench: individual agreements set up by the AP; updated mid-session by the AP. Every
+% configuration in the study wakes each station every 102.4 ms (one beacon interval).
+
+\subsection{Buffer status reporting}
+\todo{The QoS Control Queue Size subfield (256-byte units, 0--254), how an AP learns a station's backlog, and why it matters for scheduling.}
+
+\subsection{DRL for TWT scheduling}
+\todo{Prior work: \cite{maksud2026icccn} (LSTM-PPO in ns-3, heterogeneous traffic) and others. Do not cite anything you have not read.}
+\note{related work on TWT scheduling, DRL for Wi-Fi power saving, and Wi-Fi testbeds: add here, with entries in refs.bib}
+
+\subsection{Simulation-to-hardware gap}
+\todo{What is known about running policies trained in ns-3 on real hardware; what this paper adds.}

@@ -1,0 +1,75 @@
+% main.tex -- IEEE conference paper (two-column, IEEEtran), the format of the ICCCN'26 paper.
+% Build: see README.md (Overleaf, or `make` with latexmk or tectonic).
+%
+% Write in sections/*.tex. \todo{...} marks what is still to write (red in the PDF);
+% \note{...} is a remark for the authors (blue). Remove both before submission:
+% \finaltrue below turns them off, and the build then fails if any \todo is left.
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\newif\iffinal
+\finalfalse % \finaltrue for the submission
+\iffinal
+  \DeclareRobustCommand{\todo}[1]{\errmessage{TODO left in the paper}}
+  \DeclareRobustCommand{\note}[1]{}
+\else
+  \DeclareRobustCommand{\todo}[1]{{\color{red}\textbf{[TODO:} #1\textbf{]}}}
+  \DeclareRobustCommand{\note}[1]{{\color{blue}[#1]}}
+\fi
+
+% A figure that is not made yet: a framed box with what it should show.
+\newcommand{\figplaceholder}[2][0.95\columnwidth]{%
+  \fbox{\parbox[c][4cm][c]{#1}{\centering\small\color{red}Figure to make:\\ #2}}}
+
+% Terms used throughout; change them here once.
+\newcommand{\halow}{Wi-Fi HaLow}
+\newcommand{\cfg}[2]{$(#1,#2)$} % a configuration: schedule, assignment
+
+\begin{document}
+
+\title{\todo{Title}\\
+\note{e.g.\ From Simulation to Silicon: a DRL-Based TWT Scheduler on a Wi-Fi HaLow Testbed}}
+
+\author{%
+\IEEEauthorblockN{Ahmed Maksud}
+\IEEEauthorblockA{\textit{SHINE Lab} \\
+\textit{Texas State University}\\
+San Marcos, TX, USA \\
+\todo{email}}
+\and
+\IEEEauthorblockN{Marcelo M. Carvalho}
+\IEEEauthorblockA{\textit{SHINE Lab} \\
+\textit{Texas State University}\\
+San Marcos, TX, USA \\
+\todo{email}}
+% \todo{other authors: decide who else is on the paper (e.g.\ contributors to the bench firmware and the hardware-constrained retraining)}
+}
+
+\maketitle
+
+\input{sections/00-abstract}
+\input{sections/01-introduction}
+\input{sections/02-background}
+\input{sections/03-testbed}
+\input{sections/04-agent}
+\input{sections/05-method}
+\input{sections/06-results}
+\input{sections/07-discussion}
+\input{sections/08-conclusion}
+
+\section*{Acknowledgment}
+\todo{funding, lab, anyone who helped with the bench}
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

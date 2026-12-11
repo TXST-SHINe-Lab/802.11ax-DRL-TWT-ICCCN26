@@ -1,0 +1,51 @@
+# Builds paper/main.pdf whenever paper/ changes, and keeps the newest one on the
+# "paper-draft" pre-release (one stable link). Each run's PDF, and the LaTeX log if the
+# build fails, is also kept as a run artifact. Nothing else in the repository is built here.
+name: Paper PDF
+
+on:
+  push:
+    paths:
+      - "paper/**"
+      - ".github/workflows/paper.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: paper-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pdf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile
+        uses: xu-cheng/latex-action@v3
+        with:
+          root_file: main.tex
+          working_directory: paper
+
+      - name: Keep the PDF with this run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-${{ github.sha }}
+          path: |
+            paper/main.pdf
+            paper/main.log
+          if-no-files-found: warn
+
+      - name: Put the PDF on the paper-draft pre-release
+        if: github.ref_name == 'paper-halow-bench' || github.ref_name == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view paper-draft >/dev/null 2>&1 || \
+            gh release create paper-draft --target "${GITHUB_SHA}" --prerelease \
+              --title "Paper draft (HaLow bench)" --notes "Rebuilt on every push that changes paper/."
+          gh release edit paper-draft --notes "Built from ${GITHUB_REF_NAME} ${GITHUB_SHA::7} on $(date -u '+%Y-%m-%d %H:%M UTC')."
+          gh release upload paper-draft paper/main.pdf --clobber
